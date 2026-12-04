@@ -1,0 +1,291 @@
+# Remote Presence（机甲女战士）现代化修复报告
+
+> **项目仓库：https://github.com/HaoJun0823/RemotePresenceFix**
+> 面向玩家的使用说明见 [使用说明.md](使用说明.md)；干净可运行版见 `dist/RemotePresence_Fixed.zip`。
+
+分析对象：`I:\LocalGames\Remote Presence\RemoPre.exe`
+分析方式：IDA Pro MCP（ Hex-Rays 反编译 + 交叉引用 + 字节级核对）
+日期：2026-12-04
+
+---
+
+## 一、结论速览
+
+| 问题 | 根因 | 处理方式 | 状态 |
+|---|---|---|---|
+| 乱码 | 游戏本体是**繁体中文 Big5** 版；MFC/USER32 把 Big5 字节按 `CP_ACP`(936/GBK) 转成 UTF-16 | 自封装 `RemoPreLauncher.exe` + `locale_hook.dll`（IAT hook，强制 CP950） | **已落地并通过自测** |
+| 文字不显示 | 同上：动态拼装的字符串在 CP936 下解成垃圾码点；静态 GDI 文本因字体本身就是 Big5 反而正常 | 同上 | **已落地并通过自测** |
+| 音频依赖 CD | 启动逻辑只在**找不到 BGM/BGMWAV 目录**时才去找 CD | 在目录建 `BGMWAV\` 并放 `BGMxx.DAT`（就是标准 WAV） | **已落地**，无需改 exe |
+| 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**，产出 `dist/RemoPre.exe` |
+
+---
+
+## 二、二进制画像
+
+- 32 位 PE，ImageBase `0x400000`，入口 `0x4BB42A`，MD5 `49c1aa2e42b1f59f8b1aaaea79f08abe`
+- VC6 + 动态 MFC42（大量 `CString` / `CWnd` / `CFileFind` 导入）
+- 图形：`ddraw.dll`（`DirectDrawCreate`）+ `d3drm.dll`（`Direct3DRMCreate` 等）
+- 音频：`WINMM` 的 `mciSendCommandA` / `mmioOpenA` 系列 + DirectSound
+- **关键身份判定**：`.data` 段有 2345 条 Big5 中文 UI 字符串，例如
+  - `0x4D80A8`「高低差地圖」、`0x4D81DC`「攻擊」、`0x4D8378`「新細明體」
+  - 所以这是**繁中本地化版**，README.TXT 里的日文是原版残留，不是语言依据。
+
+---
+
+## 三、问题一：乱码 + 文字不显示
+
+### 证据链
+
+1. `.data` 段字符串全部是 Big5：`高低差地圖` / `方向變更` / `攻擊` / `移動` ……
+2. 字体名 `pszFaceName` @ `0x4D8378` 的字节 `B7 73 B2 D3 A9 FA C5 E9`，按 Big5 解码正是「新細明體」（繁体 Windows 的 PMingLiU）。
+3. 多处 `CreateFontA(..., iCharSet=0x88, ..., &pszFaceName)`：
+   - `0x416990`、`0x41B360`、`0x461CD0` 等
+   - **更正（重要）**：`0x88` 是 `CHINESEBIG5_CHARSET`，`0x80` 才是 `SHIFTJIS_CHARSET`。
+     字体名「新細明體」与字符集 0x88 是自洽的 Big5 组合，**字体本身不是乱码主因**。
+     早先报告中「0x88=日文字符集」的说法有误，已按 WINAPI 常量更正。
+4. 次要因素：`sub_45D440` / `sub_45E2D0` 里
+   `SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, cbSize=0x154=340, ...)`。
+   Vista 以后该结构要求 `cbSize=376`，调用会失败且返回值未被检查，`LOGFONTA lf` 未被填充就交给 `CreateFontIndirectA`，导致 MFC 控件条字体异常。
+
+### 为什么在简体系统上表现为"乱码 + 不显示"
+
+Big5 双字节被 CP936 当成 GBK 解释 → 码点全错 → 乱码。
+
+真正的转换点在 MFC42 / USER32：它们把 ANSI 字符串转 UTF-16 时用 `CP_ACP`（本机 = 936）。
+而 GDI `TextOutA` / `DrawTextA` 直接用字体的 Big5 字符集解释字节，所以**静态文本反而正常**。
+这正好解释截图里「位图/静态中文正常、MessageBox 与动态拼装文字乱码」的现象。
+
+### 处理方案
+
+**已自封装 locale 壳（见第八节）**：`RemoPreLauncher.exe` + `locale_hook.dll`，用 MSVC x86 编译，
+把游戏进程的 `CP_ACP` 相关 API 在导入表层面重定向到 CP950 / zh-TW。不依赖 Locale Emulator，不改注册表、不改系统区域。
+
+> 单纯调用 `SetThreadLocale(zh-TW)` 的启动器**无效**：`CP_ACP` 来自系统区域设置，`CP_THREAD_ACP` 才受线程区域影响，
+> 而游戏和 MFC42 用的都是 `CP_ACP`。所以必须走 IAT hook（Locale Emulator 也是这个原理）。
+
+其他备选方案：
+- Locale Emulator 以 `Chinese (Traditional), zh-TW` 启动（效果等价，但需外部依赖）。
+- 全局改系统区域设置为 `中文(繁体, 台湾)` 并重启（影响所有程序，不推荐）。
+- 把 2345 条 UI 字符串批量转码成 GBK 理论上可行，但字符串在连续数据区，牵一发动全身，风险过高，不建议。
+
+---
+
+## 四、问题二：音频从 CD 改为目录读取
+
+### 调用链
+
+```
+sub_464870 / sub_44AFB0  (窗口初始化)
+  └─ sub_415B80  (BGM 管理器初始化)
+       ├─ sub_415D70(this, dword_4F0F58)   ← 检查游戏目录下是否有 BGM / BGMWAV 子目录
+       ├─ 若无 → 遍历 C:..Z:，GetDriveType==CDROM/REMOVABLE 且卷标==String1 → 用光盘上的目录
+       └─ 若还无 → sub_41D6C0 → MCI CD 音轨播放器 (对象存入 *(this+3))
+```
+
+播放时分三路（`sub_415EE0`）：
+
+| 条件 | 路径 | 播放函数 |
+|---|---|---|
+| `*(this+3)` 非空（CD 设备） | MCI 音轨 | `sub_41D970`：`MCI_STATUS`(0x814) 查长度 + `MCI_PLAY`(0x806) |
+| `*(this+4)` 非空（BGM 目录） | `BGM\BGM%02d.DAT` | `sub_45CE60`：COM / DirectShow（MP3 路线） |
+| `dword_4F0F48` 非空（DirectSound 可用） | `BGMWAV\BGM%02d.DAT` | `sub_4373E0`：mmio 读 RIFF + DirectSound PCM |
+
+`sub_436E20` 用 `mmioDescend` 找 `RIFF`/`WAVE`/`fmt `/`data`，`sub_4373E0` 里写死 `WAVE_FORMAT_PCM=1`。
+→ **BGMxx.DAT 就是标准 WAV 文件，换扩展名即可。**
+
+### 已执行的落地操作
+
+在游戏目录新建 `BGMWAV\`，把抓轨音轨复制并重命名：
+
+```
+G:\Downloads\机甲女战士音乐修补版 ver2\extracted\TRACKS\TRACK_02.wav
+    → I:\LocalGames\Remote Presence\BGMWAV\BGM02.DAT
+    ……
+    TRACK_14.wav → BGM14.DAT
+```
+
+共 13 首，约 457 MiB。格式核验：2 声道 / 16 bit / 44100 Hz / PCM。
+
+因为 `sub_415D70` 的目录检查发生在找光驱之前，只要 `BGMWAV\` 存在，游戏**根本不会再碰 CD**，exe 无需任何修改。
+
+曲目号对应关系由 `sub_464F00` 中的 `sub_415EE0(dword_4F0F4C, 2, 1)` 等调用确认：内部曲目号从 2 起，与抓轨文件名 `TRACK_02…14` 一致。
+
+---
+
+## 五、问题三：开头全屏独占 → 窗口化
+
+### 证据链
+
+启动窗口初始化 `sub_464870`（文件偏移 `0x464870`）：
+
+```asm
+46495A  mov     dword_4F0F74, 13h        ; 0x13 = DDSCL_EXCLUSIVE|NOWINDOWCHANGES|ALLOWMODEX
+464967  push    13h
+46496D  call    [ecx+50h]                ; IDirectDraw::SetCooperativeLevel(hwnd, 0x13)
+```
+
+游戏主窗口初始化 `sub_44AFB0` 则是相反的设置：
+
+```asm
+        mov     dword_4F0F74, 8           ; DDSCL_NORMAL
+        call    IDirectDraw::SetCooperativeLevel(hwnd, 8)
+```
+
+开场 AVI（`Logo.AVI` / `Title.AVI`）`sub_4618D0` 会根据该标志决定是否强制切显示模式：
+
+```asm
+4619E6  mov     al, byte ptr dword_4F0F74
+4619F1  test    al, 8
+4619F3  jnz     loc_461A2B                ; 已是窗口模式则跳过
+4619F5  call    [ecx+54h]                 ; SetDisplayMode(640,480,16)
+```
+
+同样受该标志控制的还有 `sub_461CD0`、`sub_464F00`（800×600 / 640×480 分支）。
+因此**只改启动窗口那两处 `0x13` 为 `0x08`**，就能一处解决全部：
+
+- 协作级别变成 `DDSCL_NORMAL`（窗口模式）
+- `dword_4F0F74 & 8 != 0` → 所有 `SetDisplayMode` 分支自动跳过
+
+### 已应用的补丁
+
+| VA | 文件偏移 | 原字节 | 新字节 | 含义 |
+|---|---|---|---|---|
+| `0x464960` | `0x64960` | `13` | `08` | `mov dword_4F0F74, 8` |
+| `0x464968` | `0x64968` | `6A 13` → `13` | `08` | `push 8`（DDSCL_NORMAL） |
+| `0x4D8EEC` | `0xD8EEC` | `91 53 91 CC 83 7D 83 62 83 76` | `A5 FE C5 E9 A6 61 B9 CF 00` | 日文「全体マップ」→ 繁中「全體地圖」 |
+
+产出：`dist/RemoPre.exe`
+- 原 MD5 `49c1aa2e42b1f59f8b1aaaea79f08abe`
+- 补丁 MD5 `bafa8161fa1d31dffcc494c3423fe85f`（含漏网日文修复）
+- 大小不变（1,163,264 字节）。窗口化 2 字节 + 日文字符串 9 字节。
+
+> `.text` 段 RVA 与文件偏移相同（均为 `0x1000` 起），所以文件偏移 = VA − `0x400000`。
+
+### 部署
+
+1. 备份原版 `RemoPre.exe`。
+2. 用 `dist/RemoPre.exe` 替换游戏目录中的同名文件。
+3. 用 Locale Emulator 以 `zh-TW` 启动。
+
+### 风险 / 待验证
+
+- 本次是**静态逆向 + 字节补丁**，没有做 GUI 运行时实测。请先在备份上验证。
+- 窗口化后 AVI 由 `MCIWndCreateA(..., 0x510A, ...)` 播放，可能出现黑边或拉伸；`MoveWindow` 仍会把窗口设成 640×480。
+- `d3drm.dll` 是 2002 年版本，Win10/11 上可能还需兼容模式（Windows XP SP3）。
+- 补丁只影响启动窗口；如果游戏后期某个 3D 场景仍自行调用 `SetDisplayMode`，需再按同样的 `dword_4F0F74 & 8` 思路处理。
+
+---
+
+## 六、关键地址速查
+
+| 地址 | 作用 |
+|---|---|
+| `0x41D970` | MCI CD 音轨播放封装（MCI_STATUS + MCI_PLAY） |
+| `0x415EE0` | BGM 三路选择（CD / BGM / BGMWAV） |
+| `0x415D70` | 扫描目录下的 `BGM` / `BGMWAV` 子目录 |
+| `0x415B80` | BGM 管理器初始化（目录 → 光盘 → MCI CD） |
+| `0x436E20` | RIFF/WAVE 解析（mmio） |
+| `0x4373E0` | BGMWAV 播放（DirectSound PCM） |
+| `0x4618D0` | Logo/Title AVI 开场（全屏 SetDisplayMode 处） |
+| `0x464870` | **启动窗口初始化（全屏独占源头，patch 点）** |
+| `0x44AFB0` | 游戏主窗口初始化（已是 DDSCL_NORMAL） |
+| `0x4D8378` | 字体名「新細明體」(Big5) |
+| `0x4F0F74` | DirectDraw 协作级别标志全局（bit3 = 窗口模式） |
+| `0x4F0F54` | IDirectDraw 接口指针全局 |
+| `0x4F0F4C` | BGM 管理器对象全局 |
+
+---
+
+## 七、复现脚本
+
+- `tools/make_patch.py` — 从原版 exe 重新生成窗口化补丁
+- `tools/prepare_audio.py` — 重新生成 `BGMWAV\BGMxx.DAT`
+- `tools/build_launcher.ps1` — 用 MSVC x86 重新编译壳
+
+---
+
+## 八、自封装 locale 壳（本次新增）
+
+### 为什么不能简单写个 `SetThreadLocale` 启动器
+
+游戏 exe 的导入表里**没有任何区域 API**——没有 `GetACP`、没有 `MultiByteToWideChar`。
+真正做 ANSI→UTF-16 转换的是动态链接的 `MFC42.dll` 和 `USER32.dll`，它们用 `CP_ACP`。
+`CP_ACP` 取自系统区域设置（本机 936），`SetThreadLocale` 只影响 `CP_THREAD_ACP`，对 `CP_ACP` 无效。
+所以必须像 Locale Emulator 那样在目标进程内 hook。
+
+### 实现
+
+| 文件 | 作用 |
+|---|---|
+| `src/launcher.c` → `dist/RemoPreLauncher.exe` | 以 `CREATE_SUSPENDED` 启动目标 → `CreateRemoteThread(LoadLibraryW)` 注入 DLL → 等 DLL 的 hook 完成事件 → 恢复主线程 |
+| `src/locale_hook.c` → `dist/locale_hook.dll` | 遍历进程内所有模块（主 exe + MFC42 + USER32 + …），改写 IAT：把区域 API 指向 hook 实现 |
+
+hook 的具体 API：
+
+- `GetACP` → 950；`GetSystemDefaultLCID` / `GetUserDefaultLCID` → `0x0404` (zh-TW)
+- `MultiByteToWideChar` / `WideCharToMultiByte`：`CP_ACP`/`CP_THREAD_ACP` → 950
+- `GetCPInfo` / `GetCPInfoExA/W` / `GetLocaleInfoA/W`：同样改报 950
+- `MessageBoxA` / `MessageBoxExA`：显式用 CP950 转 UTF-16 后调 `MessageBoxW`（对话框乱码的直接来源）
+- `CreateFontA` / `CreateFontIndirectA`：仅把误传的 `SHIFTJIS_CHARSET(0x80)` 改成 `CHINESEBIG5_CHARSET(0x88)`；游戏原本传的就是 0x88，不会被误伤
+- **`SetWindowTextA` / `CreateWindowExA`（标题栏）**：USER32 把 ANSI 标题转 UTF-16 使用系统内部 ANSI 代码页，
+  不经过我们 hook 的 `MultiByteToWideChar` 导出函数，所以标题栏仍会乱码。
+  这两个 hook 显式用 CP950 把标题转成 UTF-16 后调用 `SetWindowTextW` / `CreateWindowExW`。
+  这是 MFC42 调用的（游戏 exe 自身并未直接导入这两个 API），模块遍历已覆盖。
+- **`GetMenuStringA`（菜单项）**：菜单资源本身是 Unicode（UTF-16LE），繁中文字正确
+  （MENU 128 解出「檔案」「新遊戲」「顯示」「輔助」…）。但游戏导入 `GetMenuStringA` 读菜单项时，
+  USER32 内部按 CP936 把 Unicode 转成 ANSI，游戏再按 Big5 显示就乱。
+  hook 改走 `GetMenuStringW` 拿 Unicode，再用 CP950 转成 Big5 ANSI 返回；失败则回退原 A 版本。
+  实测：未注入返回 `99 6E B0 B8`（GBK 错码），注入后返回 `C0 C9 AE D7`（Big5「檔案」）。
+
+DLL 通过 `Local\RemoPreHookReady_<PID>` 命名事件通知启动器，确保 IAT 改写完成才放行主线程。
+DLL 所在目录还会生成 `hook_log.txt`，记录 `pid`、实际改写的 IAT 条目数与 hook 后的 `GetACP()`，可用于确认注入是否生效
+（实测 `patched_iat_entries=25 GetACP(hooked)=950`）。
+
+### 自测结果（已实际运行）
+
+`dist/test_hook.exe` 直接跑 vs 经壳启动：
+
+| | 未注入 | 经壳注入 |
+|---|---|---|
+| `GetACP()` | 936 | **950** |
+| LCID | 0x0804 | **0x0404** |
+| Big5 `B773B2D3A9FAC5E9` 经 `CP_ACP` 解码 | `U+7A5D U+707F U+E80B U+7830`（垃圾） | **`U+65B0 U+7D30 U+660E U+9AD4`（新細明體）** |
+
+标题栏单独验证（`test_title.exe`，分别走 `CreateWindowExA` 和 `SetWindowTextA` 两条路径）：
+
+| | 未注入 | 经壳注入 |
+|---|---|---|
+| 窗口标题 Unicode | `U+7A5D U+707F U+E80B U+7830`（就是你截图里的「虫内薄厨」） | **`U+65B0 U+7D30 U+660E U+9AD4`** |
+
+`hook_log.txt` 会实时记录 `window title raw bytes: B7 73 ... -> U+65B0 7D30 660E 9AD4`，可直接核对。
+
+### 漏网日文字符串「全体マップ」导致的一个 `???`
+
+运行日志里发现绝大多数标题都是 Big5，但有一条是 Shift-JIS：
+
+```
+window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
+```
+
+按 CP950 解不出来 → 显示成 `???`。那 9 字节按 Shift-JIS 解正是「**全体マップ**」（全体地图）。
+它位于 exe 文件偏移 `0xD8EEC`（VA `0x4D8EEC`），夹在一堆 Big5 UI 文本中间，是繁中化时漏掉的一条日文。
+
+修法：直接改 exe（不靠壳特例），把 9 字节 SJIS 换成 8 字节 Big5「全體地圖」`A5 FE C5 E9 A6 61 B9 CF`，末位补 `00`。
+已加入 `tools/make_patch.py`，重新生成的 `dist/RemoPre.exe` / `RemoPre_Fix.exe` 已包含此修复。
+补丁 MD5 从 `38259725…` 变为 `bafa8161…`。
+
+### 使用
+
+1. 把 `dist/RemoPreLauncher.exe` 和 `dist/locale_hook.dll` 一起放到游戏目录
+   （即 `I:\LocalGames\Remote Presence\`）。
+2. 双击 `RemoPreLauncher.exe`：默认启动同目录的 `RemoPre_Fix.exe`（窗口化补丁版）；
+   若不存在则退回 `RemoPre.exe`。
+3. 也可指定目标：`RemoPreLauncher.exe <目标exe> [参数...]`。
+4. 启动器会等游戏退出并打印退出码；若要它立即返回，可自行删掉 `launcher.c` 末尾的 `WaitForSingleObject(pi.hProcess, INFINITE)` 重新编译。
+
+### 已知边界
+
+- 只 hook **静态导入表**。通过 `GetProcAddress` 动态取得函数指针，或 delay-load 的调用不在覆盖范围内（本游戏的 MFC42 是静态导入，已覆盖）。
+- 只注入一次，游戏后续 `LoadLibrary` 新载入的模块不会被 patch。
+- 这是进程内运行时补丁，不改 exe 文件；与 `dist/RemoPre.exe` 的窗口化字节补丁互不冲突。
+- 杀软可能把 `CreateRemoteThread` 注入报为可疑行为——这是壳的正常实现，需自行放行。

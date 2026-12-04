@@ -1,0 +1,26 @@
+# 构建中间产物
+*.obj
+dist/obj/
+
+# 本地测试程序（只用于开发验证，不是交付物）
+dist/test_*.exe
+
+# 运行时生成的日志
+hook_log.txt
+dist/hook_log.txt
+
+# 打包出来的游戏 zip（体积太大，且含第三方游戏资源，不入库）
+dist/*.zip
+
+# IDA 数据库与游戏存档
+*.i64
+*.idb
+*.nam
+*.til
+
+# Windows / 编辑器杂项
+Thumbs.db
+desktop.ini
+.vs/
+__pycache__/
+*.pyc

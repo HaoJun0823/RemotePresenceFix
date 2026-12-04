@@ -1,0 +1,455 @@
+/*
+ * locale_hook.dll - x86 only
+ *
+ * 给 RemoPre.exe 注入用：通过改写进程内各模块的导入表(IAT)，
+ * 把 ANSI 代码页相关的 API 重定向到 CP950 (Big5)，
+ * 并把错误指定的 SHIFTJIS_CHARSET(0x80) 字体改成 CHINESEBIG5_CHARSET(0x88)。
+ *
+ * 注意：0x88 其实是 CHINESEBIG5_CHARSET，不是 SHIFTJIS_CHARSET。
+ *       游戏数据本身是 Big5，字体名「新細明體」也是 Big5，
+ *       真正错位的是 MFC / USER32 在 ANSI->UTF16 转换时使用的 CP_ACP(=936)。
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <tlhelp32.h>
+#include <string.h>
+#include <stdio.h>
+
+#define TARGET_CP       950
+#define TARGET_LCID     0x0404          /* zh-TW */
+#define BIG5_CHARSET    0x88            /* CHINESEBIG5_CHARSET */
+#define SJIS_CHARSET    0x80            /* SHIFTJIS_CHARSET */
+
+static HMODULE g_hDll = NULL;
+static HANDLE  g_hReady = NULL;
+
+/* ---- 原始函数指针（从系统 DLL 直接取，不走被改写的 IAT） ---- */
+typedef UINT   (WINAPI *FN_GETACP)(void);
+typedef LCID   (WINAPI *FN_GETLCID)(void);
+typedef LANGID (WINAPI *FN_GETLANGID)(void);
+typedef int    (WINAPI *FN_MB2WC)(UINT, DWORD, LPCSTR, int, LPWSTR, int);
+typedef int    (WINAPI *FN_WC2MB)(UINT, DWORD, LPCWSTR, int, LPSTR, int, LPCSTR, BOOL *);
+typedef BOOL   (WINAPI *FN_GETCPINFO)(UINT, LPCPINFO);
+typedef BOOL   (WINAPI *FN_GETCPINFOEXA)(UINT, DWORD, LPCPINFOEXA);
+typedef BOOL   (WINAPI *FN_GETCPINFOEXW)(UINT, DWORD, LPCPINFOEXW);
+typedef int    (WINAPI *FN_GETLOCALEINFOA)(LCID, LCTYPE, LPSTR, int);
+typedef int    (WINAPI *FN_GETLOCALEINFOW)(LCID, LCTYPE, LPWSTR, int);
+typedef HFONT  (WINAPI *FN_CREATEFONTA)(int, int, int, int, int, DWORD, DWORD,
+                                        DWORD, DWORD, DWORD, DWORD, DWORD,
+                                        DWORD, LPCSTR);
+typedef HFONT  (WINAPI *FN_CREATEFONTINDIRECTA)(const LOGFONTA *);
+typedef int    (WINAPI *FN_MESSAGEBOXA)(HWND, LPCSTR, LPCSTR, UINT);
+typedef int    (WINAPI *FN_MESSAGEBOXEXA)(HWND, LPCSTR, LPCSTR, UINT, WORD);
+typedef int    (WINAPI *FN_MESSAGEBOXW)(HWND, LPCWSTR, LPCWSTR, UINT);
+typedef BOOL   (WINAPI *FN_SETWINDOWTEXTA)(HWND, LPCSTR);
+typedef BOOL   (WINAPI *FN_SETWINDOWTEXTW)(HWND, LPCWSTR);
+typedef HWND   (WINAPI *FN_CREATEWINDOWEXA)(DWORD, LPCSTR, LPCSTR, DWORD,
+                                            int, int, int, int, HWND, HMENU,
+                                            HINSTANCE, LPVOID);
+typedef HWND   (WINAPI *FN_CREATEWINDOWEXW)(DWORD, LPCWSTR, LPCWSTR, DWORD,
+                                            int, int, int, int, HWND, HMENU,
+                                            HINSTANCE, LPVOID);
+typedef int    (WINAPI *FN_GETMENUSTRINGA)(HMENU, UINT, LPSTR, int, UINT);
+typedef int    (WINAPI *FN_GETMENUSTRINGW)(HMENU, UINT, LPWSTR, int, UINT);
+
+static FN_MB2WC             realMB2WC;
+static FN_WC2MB             realWC2MB;
+static FN_GETCPINFO         realGetCPInfo;
+static FN_GETCPINFOEXA      realGetCPInfoExA;
+static FN_GETCPINFOEXW      realGetCPInfoExW;
+static FN_GETLOCALEINFOA    realGetLocaleInfoA;
+static FN_GETLOCALEINFOW    realGetLocaleInfoW;
+static FN_CREATEFONTA       realCreateFontA;
+static FN_CREATEFONTINDIRECTA realCreateFontIndirectA;
+static FN_MESSAGEBOXW       realMessageBoxW;
+static FN_SETWINDOWTEXTW    realSetWindowTextW;
+static FN_CREATEWINDOWEXW   realCreateWindowExW;
+static FN_GETMENUSTRINGW    realGetMenuStringW;
+static FN_GETMENUSTRINGA    realGetMenuStringA;
+
+/* ---- hook 实现 ---- */
+static UINT WINAPI hookGetACP(void) { return TARGET_CP; }
+
+static LCID WINAPI hookGetSystemDefaultLCID(void) { return TARGET_LCID; }
+static LCID WINAPI hookGetUserDefaultLCID(void) { return TARGET_LCID; }
+static LANGID WINAPI hookGetSystemDefaultLangID(void) { return (LANGID)TARGET_LCID; }
+static LANGID WINAPI hookGetUserDefaultLangID(void) { return (LANGID)TARGET_LCID; }
+
+static int WINAPI hookMB2WC(UINT cp, DWORD flags, LPCSTR in, int cb, LPWSTR out, int cch)
+{
+    if (cp == CP_ACP || cp == CP_THREAD_ACP) cp = TARGET_CP;
+    return realMB2WC(cp, flags, in, cb, out, cch);
+}
+
+static int WINAPI hookWC2MB(UINT cp, DWORD flags, LPCWSTR in, int cch,
+                            LPSTR out, int cb, LPCSTR def, BOOL *used)
+{
+    if (cp == CP_ACP || cp == CP_THREAD_ACP) cp = TARGET_CP;
+    return realWC2MB(cp, flags, in, cch, out, cb, def, used);
+}
+
+static BOOL WINAPI hookGetCPInfo(UINT cp, LPCPINFO info)
+{
+    if (cp == CP_ACP || cp == CP_THREAD_ACP) cp = TARGET_CP;
+    return realGetCPInfo(cp, info);
+}
+
+static BOOL WINAPI hookGetCPInfoExA(UINT cp, DWORD flags, LPCPINFOEXA info)
+{
+    if (cp == CP_ACP || cp == CP_THREAD_ACP) cp = TARGET_CP;
+    return realGetCPInfoExA(cp, flags, info);
+}
+
+static BOOL WINAPI hookGetCPInfoExW(UINT cp, DWORD flags, LPCPINFOEXW info)
+{
+    if (cp == CP_ACP || cp == CP_THREAD_ACP) cp = TARGET_CP;
+    return realGetCPInfoExW(cp, flags, info);
+}
+
+static int WINAPI hookGetLocaleInfoA(LCID lcid, LCTYPE type, LPSTR buf, int cch)
+{
+    if (lcid == LOCALE_SYSTEM_DEFAULT || lcid == LOCALE_USER_DEFAULT) lcid = TARGET_LCID;
+    if (type == LOCALE_IDEFAULTANSICODEPAGE) {
+        if (buf && cch >= 4) { strcpy(buf, "950"); return 4; }
+    }
+    return realGetLocaleInfoA(lcid, type, buf, cch);
+}
+
+static int WINAPI hookGetLocaleInfoW(LCID lcid, LCTYPE type, LPWSTR buf, int cch)
+{
+    if (lcid == LOCALE_SYSTEM_DEFAULT || lcid == LOCALE_USER_DEFAULT) lcid = TARGET_LCID;
+    if (type == LOCALE_IDEFAULTANSICODEPAGE) {
+        if (buf && cch >= 4) { wcscpy(buf, L"950"); return 4; }
+    }
+    return realGetLocaleInfoW(lcid, type, buf, cch);
+}
+
+static HFONT WINAPI hookCreateFontA(int h, int w, int esc, int orient, int weight,
+                                    DWORD italic, DWORD underline, DWORD strike,
+                                    DWORD charset, DWORD outp, DWORD clip,
+                                    DWORD qual, DWORD pitch, LPCSTR face)
+{
+    if (charset == SJIS_CHARSET) charset = BIG5_CHARSET;
+    return realCreateFontA(h, w, esc, orient, weight, italic, underline, strike,
+                           charset, outp, clip, qual, pitch, face);
+}
+
+static HFONT WINAPI hookCreateFontIndirectA(const LOGFONTA *lf)
+{
+    LOGFONTA tmp;
+    if (lf && lf->lfCharSet == SJIS_CHARSET) {
+        tmp = *lf;
+        tmp.lfCharSet = BIG5_CHARSET;
+        lf = &tmp;
+    }
+    return realCreateFontIndirectA(lf);
+}
+
+/* MessageBoxA: USER32 按 CP_ACP 把 ANSI 转 UTF16，在简体系统上必然乱码。
+ * 这里直接用 CP950 转成 UTF16 再调 MessageBoxW。 */
+static int WINAPI hookMessageBoxA(HWND hWnd, LPCSTR text, LPCSTR caption, UINT type)
+{
+    LPWSTR wt = NULL, wc = NULL;
+    int n, ret;
+
+    n = realMB2WC(TARGET_CP, 0, text, -1, NULL, 0);
+    if (n > 0) {
+        wt = (LPWSTR)LocalAlloc(LMEM_FIXED, (size_t)n * sizeof(WCHAR));
+        if (wt) realMB2WC(TARGET_CP, 0, text, -1, wt, n);
+    }
+    n = realMB2WC(TARGET_CP, 0, caption, -1, NULL, 0);
+    if (n > 0) {
+        wc = (LPWSTR)LocalAlloc(LMEM_FIXED, (size_t)n * sizeof(WCHAR));
+        if (wc) realMB2WC(TARGET_CP, 0, caption, -1, wc, n);
+    }
+    ret = realMessageBoxW(hWnd, wt, wc, type);
+    if (wt) LocalFree(wt);
+    if (wc) LocalFree(wc);
+    return ret;
+}
+
+static int WINAPI hookMessageBoxExA(HWND hWnd, LPCSTR text, LPCSTR caption,
+                                    UINT type, WORD lang)
+{
+    return hookMessageBoxA(hWnd, text, caption, type);
+}
+
+/* 标题栏：USER32 内部用系统 ANSI 代码页把 ANSI 标题转成 UTF-16 存起来，
+ * 不经过我们 hook 的 MultiByteToWideChar 导出，所以必须拦 A 版本调用点。
+ * 这里显式按 CP950 转换后调用 W 版本。 */
+static LPWSTR Big5ToWide(LPCSTR s)
+{
+    int n;
+    LPWSTR w;
+    if (!s) return NULL;
+    n = realMB2WC(TARGET_CP, 0, s, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    w = (LPWSTR)LocalAlloc(LMEM_FIXED, (size_t)n * sizeof(WCHAR));
+    if (!w) return NULL;
+    if (realMB2WC(TARGET_CP, 0, s, -1, w, n) <= 0) { LocalFree(w); return NULL; }
+    return w;
+}
+
+/* 记录标题栏转换过程，写到 hook_log.txt 供验证 */
+static char g_titleLog[2048] = "";
+static void LogTitle(LPCSTR s, LPWSTR w)
+{
+    char line[256];
+    int n = 0, i, cap;
+    if (!s) return;
+
+    cap = (int)strlen(g_titleLog);
+    if (cap >= (int)sizeof(g_titleLog) - 260) return;
+
+    n += wsprintfA(line + n, "window title raw bytes:");
+    for (i = 0; s[i] && i < 12; i++)
+        n += wsprintfA(line + n, " %02X", (unsigned char)s[i]);
+    n += wsprintfA(line + n, " -> U+");
+    if (w) {
+        for (i = 0; i < 4 && w[i]; i++)
+            n += wsprintfA(line + n, "%s%04X", i ? " " : "", (unsigned)w[i]);
+    }
+    n += wsprintfA(line + n, "\r\n");
+    lstrcatA(g_titleLog, line);
+
+    /* 实时追加到日志文件，避免 WriteLog 早于标题设置导致漏记 */
+    {
+        WCHAR path[MAX_PATH], *slash;
+        HANDLE h;
+        DWORD written;
+        if (GetModuleFileNameW(g_hDll, path, MAX_PATH)) {
+            slash = wcsrchr(path, L'\\');
+            if (slash) {
+                wcscpy(slash + 1, L"hook_log.txt");
+                h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (h != INVALID_HANDLE_VALUE) {
+                    SetFilePointer(h, 0, NULL, FILE_END);
+                    WriteFile(h, line, n, &written, NULL);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+}
+
+static BOOL WINAPI hookSetWindowTextA(HWND hWnd, LPCSTR text)
+{
+    LPWSTR w = Big5ToWide(text);
+    LogTitle(text, w);
+    BOOL ret = realSetWindowTextW(hWnd, w);
+    if (w) LocalFree(w);
+    return ret;
+}
+
+/* 菜单资源本身是 Unicode（繁中文字正确）。但 MFC 用 GetMenuStringA 读菜单项时，
+ * USER32 会把 Unicode 按系统 ANSI 代码页(936)转成 ANSI，于是再显示就乱。
+ * 改走 W 版本拿 Unicode，再按 CP950 转成 ANSI 返回，符合游戏对 Big5 的预期。 */
+static int WINAPI hookGetMenuStringA(HMENU hMenu, UINT uIDItem, LPSTR lpString,
+                                     int nMaxCount, UINT uFlag)
+{
+    if (!lpString || nMaxCount <= 0 || !realGetMenuStringW)
+        return realGetMenuStringA(hMenu, uIDItem, lpString, nMaxCount, uFlag);
+
+    {
+        LPWSTR wide = (LPWSTR)LocalAlloc(LMEM_FIXED, (size_t)nMaxCount * sizeof(WCHAR));
+        if (wide) {
+            int wlen = realGetMenuStringW(hMenu, uIDItem, wide, nMaxCount, uFlag);
+            if (wlen > 0) {
+                BOOL used = FALSE;
+                int n = realWC2MB(TARGET_CP, 0, wide, wlen,
+                                  lpString, nMaxCount, NULL, &used);
+                LocalFree(wide);
+                if (n > 0) return n;
+            }
+            LocalFree(wide);
+        }
+    }
+    /* 失败则回退原始 A 版本，绝不破坏菜单 */
+    return realGetMenuStringA(hMenu, uIDItem, lpString, nMaxCount, uFlag);
+}
+
+static HWND WINAPI hookCreateWindowExA(DWORD exStyle, LPCSTR className, LPCSTR windowName,
+                                       DWORD style, int x, int y, int cw, int ch,
+                                       HWND parent, HMENU menu, HINSTANCE inst, LPVOID param)
+{
+    LPWSTR wc = NULL, wn = NULL;
+    HWND ret;
+
+    /* IS_INTRESOURCE：className 可能是 MAKEINTATOM 产生的整数指针，不能当字符串读 */
+    if (className && !(((DWORD_PTR)className & 0xFFFF0000) == 0))
+        wc = Big5ToWide(className);
+    wn = Big5ToWide(windowName);
+    LogTitle(windowName, wn);
+
+    ret = realCreateWindowExW(exStyle, wc, wn, style, x, y, cw, ch,
+                              parent, menu, inst, param);
+    if (wc) LocalFree(wc);
+    if (wn) LocalFree(wn);
+    return ret;
+}
+
+/* ---- IAT 改写 ---- */
+typedef struct {
+    const char *dll;
+    const char *func;
+    void       *hook;
+} HOOK_ENTRY;
+
+static const HOOK_ENTRY g_hooks[] = {
+    { "KERNEL32.dll", "GetACP",                 hookGetACP },
+    { "KERNEL32.dll", "GetSystemDefaultLCID",   hookGetSystemDefaultLCID },
+    { "KERNEL32.dll", "GetUserDefaultLCID",     hookGetUserDefaultLCID },
+    { "KERNEL32.dll", "GetSystemDefaultLangID", hookGetSystemDefaultLangID },
+    { "KERNEL32.dll", "GetUserDefaultLangID",   hookGetUserDefaultLangID },
+    { "KERNEL32.dll", "MultiByteToWideChar",    hookMB2WC },
+    { "KERNEL32.dll", "WideCharToMultiByte",    hookWC2MB },
+    { "KERNEL32.dll", "GetCPInfo",              hookGetCPInfo },
+    { "KERNEL32.dll", "GetCPInfoExA",           hookGetCPInfoExA },
+    { "KERNEL32.dll", "GetCPInfoExW",           hookGetCPInfoExW },
+    { "KERNEL32.dll", "GetLocaleInfoA",         hookGetLocaleInfoA },
+    { "KERNEL32.dll", "GetLocaleInfoW",         hookGetLocaleInfoW },
+    { "GDI32.dll",    "CreateFontA",            hookCreateFontA },
+    { "GDI32.dll",    "CreateFontIndirectA",    hookCreateFontIndirectA },
+    { "USER32.dll",   "MessageBoxA",            hookMessageBoxA },
+    { "USER32.dll",   "MessageBoxExA",          hookMessageBoxExA },
+    { "USER32.dll",   "SetWindowTextA",         hookSetWindowTextA },
+    { "USER32.dll",   "CreateWindowExA",        hookCreateWindowExA },
+    { "USER32.dll",   "GetMenuStringA",         hookGetMenuStringA },
+};
+
+static int PatchOneIAT(HMODULE mod, const HOOK_ENTRY *e)
+{
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)mod;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_IMPORT_DESCRIPTOR *desc;
+    DWORD dirSize;
+
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    nt = (IMAGE_NT_HEADERS *)((BYTE *)mod + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+
+    dirSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+    if (!dirSize) return 0;
+    desc = (IMAGE_IMPORT_DESCRIPTOR *)((BYTE *)mod +
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+
+    for (; desc->Name && desc->FirstThunk; desc++) {
+        const char *dllName = (const char *)((BYTE *)mod + desc->Name);
+        IMAGE_THUNK_DATA *oft, *ft;
+        if (_stricmp(dllName, e->dll) != 0) continue;
+
+        oft = (IMAGE_THUNK_DATA *)((BYTE *)mod + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        ft  = (IMAGE_THUNK_DATA *)((BYTE *)mod + desc->FirstThunk);
+        for (; oft->u1.Ordinal; oft++, ft++) {
+            IMAGE_IMPORT_BY_NAME *ibn;
+            if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal)) continue;
+            ibn = (IMAGE_IMPORT_BY_NAME *)((BYTE *)mod + oft->u1.AddressOfData);
+            if (_stricmp((const char *)ibn->Name, e->func) != 0) continue;
+
+            DWORD old;
+            if (VirtualProtect(&ft->u1.Function, sizeof(void *), PAGE_READWRITE, &old)) {
+                ft->u1.Function = (DWORD)(DWORD_PTR)e->hook;
+                FlushInstructionCache(GetCurrentProcess(), &ft->u1.Function, sizeof(void *));
+                VirtualProtect(&ft->u1.Function, sizeof(void *), old, &old);
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int PatchModule(HMODULE mod)
+{
+    size_t i;
+    int n = 0;
+    if (!mod || mod == g_hDll) return 0;
+    for (i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++)
+        n += PatchOneIAT(mod, &g_hooks[i]);
+    return n;
+}
+
+static void WriteLog(int patched)
+{
+    WCHAR path[MAX_PATH], *slash;
+    char text[512];
+    HANDLE h;
+    DWORD written, n;
+
+    if (!GetModuleFileNameW(g_hDll, path, MAX_PATH)) return;
+    slash = wcsrchr(path, L'\\');
+    if (slash) wcscpy(slash + 1, L"hook_log.txt");
+    h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    n = wsprintfA(text,
+        "locale_hook loaded. pid=%u patched_iat_entries=%d GetACP(hooked)=%u\r\n",
+        (unsigned)GetCurrentProcessId(), patched, hookGetACP());
+    WriteFile(h, text, n, &written, NULL);
+    if (g_titleLog[0]) WriteFile(h, g_titleLog, (DWORD)strlen(g_titleLog), &written, NULL);
+    CloseHandle(h);
+}
+
+static DWORD WINAPI PatchThread(LPVOID param)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    MODULEENTRY32 me;
+    int patched = 0;
+
+    (void)param;
+    patched += PatchModule(GetModuleHandle(NULL));   /* 主 exe */
+
+    if (snap != INVALID_HANDLE_VALUE) {
+        me.dwSize = sizeof(me);
+        if (Module32First(snap, &me)) {
+            do { patched += PatchModule(me.hModule); } while (Module32Next(snap, &me));
+        }
+        CloseHandle(snap);
+    }
+
+    WriteLog(patched);
+    if (g_hReady) { SetEvent(g_hReady); CloseHandle(g_hReady); g_hReady = NULL; }
+    return 0;
+}
+
+static void ResolveReals(void)
+{
+    HMODULE k32 = GetModuleHandleA("KERNEL32.dll");
+    HMODULE gdi = GetModuleHandleA("GDI32.dll");
+    HMODULE usr = GetModuleHandleA("USER32.dll");
+
+    realMB2WC        = (FN_MB2WC)GetProcAddress(k32, "MultiByteToWideChar");
+    realWC2MB        = (FN_WC2MB)GetProcAddress(k32, "WideCharToMultiByte");
+    realGetCPInfo    = (FN_GETCPINFO)GetProcAddress(k32, "GetCPInfo");
+    realGetCPInfoExA = (FN_GETCPINFOEXA)GetProcAddress(k32, "GetCPInfoExA");
+    realGetCPInfoExW = (FN_GETCPINFOEXW)GetProcAddress(k32, "GetCPInfoExW");
+    realGetLocaleInfoA = (FN_GETLOCALEINFOA)GetProcAddress(k32, "GetLocaleInfoA");
+    realGetLocaleInfoW = (FN_GETLOCALEINFOW)GetProcAddress(k32, "GetLocaleInfoW");
+    realCreateFontA    = (FN_CREATEFONTA)GetProcAddress(gdi, "CreateFontA");
+    realCreateFontIndirectA = (FN_CREATEFONTINDIRECTA)GetProcAddress(gdi, "CreateFontIndirectA");
+    realMessageBoxW    = (FN_MESSAGEBOXW)GetProcAddress(usr, "MessageBoxW");
+    realSetWindowTextW = (FN_SETWINDOWTEXTW)GetProcAddress(usr, "SetWindowTextW");
+    realCreateWindowExW = (FN_CREATEWINDOWEXW)GetProcAddress(usr, "CreateWindowExW");
+    realGetMenuStringA  = (FN_GETMENUSTRINGA)GetProcAddress(usr, "GetMenuStringA");
+    realGetMenuStringW  = (FN_GETMENUSTRINGW)GetProcAddress(usr, "GetMenuStringW");
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)
+{
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        WCHAR eventName[128];
+        g_hDll = hModule;
+        DisableThreadLibraryCalls(hModule);
+
+        ResolveReals();
+
+        /* 启动器按 PID 命名事件；找不到也不影响功能，只是启动器会等超时 */
+        wsprintfW(eventName, L"Local\\RemoPreHookReady_%u", GetCurrentProcessId());
+        g_hReady = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+        if (!CreateThread(NULL, 0, PatchThread, NULL, 0, NULL))
+            g_hReady = NULL;
+    }
+    return TRUE;
+}
