@@ -17,7 +17,7 @@
 | 文字不显示 | 同上：动态拼装的字符串在 CP936 下解成垃圾码点；静态 GDI 文本因字体本身就是 Big5 反而正常 | 同上 | **已落地并通过自测** |
 | 音频依赖 CD | 启动逻辑只在 `SND\` 下找不到 BGM/BGMWAV 子目录时才去找 CD | 在 `SND\BGMWAV\` 放 `BGMxx.DAT`（就是标准 WAV） | **已落地**，无需改 exe |
 | 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**，产出 `dist/RemoPre.exe` |
-| 英文/数字文字下缘溢出表格 | 真实字体是 `CreateFontA(-12/-11)` + Big5 face → 现代系统 `tmHeight=15/13`，远超格子 9~10px；底部四标签专用 `ho=-11` 粗体 `tmAscent=11` 贴底 | 壳里 hook `CreateFontA`/`CreateFontIndirectA`：`-12/-11 → -10`；并对四个状态标签的 `DrawTextA` 矩形上移 1px | **已落地并通过自测** |
+| 英文/数字文字下缘溢出表格 | 真实字体是 `CreateFontA(-12/-11)` + Big5 face → 现代系统 `tmHeight=15/13`，远超格子 9~10px；底部四标签专用 `ho=-11` 粗体 `tmAscent=11` 贴底 | 壳里 hook `CreateFontA`/`CreateFontIndirectA`：`-12/-11 → -10`；并对四个状态标签的 `DrawTextA` 矩形上移 2px | **已落地并通过自测** |
 
 ---
 
@@ -335,7 +335,7 @@ window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
    |---|---|---|---|
    | `-12`（原值） | **15** | 12 | 14..18 |
    | `-11`（`ho` 原值） | **13** | **11** | **13..18（贴底）** |
-   | `-10`（修正后） | 12 | 10 | 13..18 → 上移后 12..18 |
+   | `-10`（修正后） | 12 | 10 | 13..18 → 上移后 11..17 |
 
    所以 `-11` 的 `tmAscent=11` 才是"有数据时贴底"的直接原因；我们旧 hook 只处理 `-12`，`ho` 完全没被碰到。
 4. 字体 fallback 是背景因素但不需处理：`CreateFontA` 的 face name 是 Big5 字节，
@@ -353,17 +353,17 @@ window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
    另加 `-11 → -10`，专门收敛状态标签的 `ho`。因为 `ho` 全程序只用于这四个标签，
    改动不会波及别处的 UI。
 2. 新增 `DrawTextA` IAT hook：仅当字符串**精确等于** `MOVING` / `ATTACK` / `RADER` / `CONTROL`
-   时，把传入矩形复制一份、`rc.top -= 1` 再调原函数。背景色块是 `ExtTextOutA` 画的，
-   不碰它，所以格子布局完全不变，只是文字上移 1px。
+   时，把传入矩形复制一份、`rc.top -= 2` 再调原函数。背景色块是 `ExtTextOutA` 画的，
+   不碰它，所以格子布局完全不变，只是文字上移 2px。
 
 自测（`test_fontfix.exe` + `test_status.exe`，用游戏真实 face 字节）：
 
 | | `-12` tmHeight/ascent | `-11` tmHeight/ascent | CONTROL ink y（9px 格子 10..19） |
 |---|---|---|---|
 | 未注入 | 15 / 12 | 13 / 11 | 13..18（贴底） |
-| 经壳注入 | 12 / 10 | 12 / 10 | **12..18** |
+| 经壳注入 | 12 / 10 | 12 / 10 | **11..17** |
 
-`hook_log.txt` 会记录 `CreateFont height -11 -> -10` 和 `status label DrawText rect top -= 1`。
+`hook_log.txt` 会记录 `CreateFont height -11 -> -10` 和 `status label DrawText rect top -= 2`。
 
 ### 可配置 / 可回退
 
@@ -373,7 +373,7 @@ window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
 [fontfix]
 shrink12=1     ; -12 -> -10，默认 1
 shrink11=1     ; -11 -> -10（状态标签），默认 1
-statusLift=1   ; 状态标签矩形上移像素，0~3，默认 1
+statusLift=2   ; 状态标签矩形上移像素，0~3，默认 2
 ```
 
 三项都改成 0 即完全回退原版表现。也可改 `locale_hook.c` 里的 `FONT_H_FIXED` / `g_statusLift` 后重编译。

@@ -4,7 +4,7 @@
 
 /* 验证状态标签 DrawText 修正：渲染 CONTROL 到 9px 高的格子，打印墨迹上下缘。
  * 未注入：ink y=13..18（贴底；再低 1px 就被裁）
- * 注入后：ink y=12..17（上移 1px）
+ * 注入后：ink y=11..17（上移 2px，上下各留 2px）
  */
 static const char GAME_FACE[] = { 0xB7,0x73,0xB2,0xD3,0xA9,0xFA,0xC5,0xE9,0 };
 

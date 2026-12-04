@@ -144,7 +144,7 @@ static int WINAPI hookGetLocaleInfoW(LCID lcid, LCTYPE type, LPWSTR buf, int cch
 
 static int g_shrink12 = 1;   /* 默认开启 */
 static int g_shrink11 = 1;   /* -11 -> -10，专治状态标签贴底 */
-static int g_statusLift = 1; /* DrawText 矩形上移 px，0=关闭 */
+static int g_statusLift = 2; /* DrawText 矩形上移 px，0=关闭；2 时 9px 格上下各留 2px */
 static int g_fontFixCount = 0;
 static int g_statusDrawLogged = 0;
 
@@ -215,7 +215,7 @@ static void LoadFontFixConfig(void)
     wcscpy(slash + 1, L"fontfix.ini");
     g_shrink12   = GetPrivateProfileIntW(L"fontfix", L"shrink12",   1, path);
     g_shrink11   = GetPrivateProfileIntW(L"fontfix", L"shrink11",   1, path);
-    g_statusLift = GetPrivateProfileIntW(L"fontfix", L"statusLift", 1, path);
+    g_statusLift = GetPrivateProfileIntW(L"fontfix", L"statusLift", 2, path);
     if (g_statusLift < 0) g_statusLift = 0;
     if (g_statusLift > 3) g_statusLift = 3;
 }
@@ -389,7 +389,7 @@ static HWND WINAPI hookCreateWindowExA(DWORD exStyle, LPCSTR className, LPCSTR w
  *   rc.top = 352/362, rc.bottom = 361/371
  * 字体 ho 是 CreateFontA(-11, weight=700, "新細明體")，tmAscent=11，
  * 于是文字基线落在格子底边、下缘被裁。这里只对这四个确切字符串
- * 把矩形上移 1px（可在 fontfix.ini 里用 statusLift 调整/关闭）。
+ * 把矩形上移 2px（可在 fontfix.ini 里用 statusLift 调整/关闭）。
  * 不改变背景色块（那是 ExtTextOutA 画的），所以布局完全不受影响。 */
 static int WINAPI hookDrawTextA(HDC hdc, LPCSTR text, int cch,
                                 LPRECT lprc, UINT format)
