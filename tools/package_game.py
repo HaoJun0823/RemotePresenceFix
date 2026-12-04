@@ -27,7 +27,8 @@ EXCLUDE_FILES = {
 # 完全排除的顶层目录
 EXCLUDE_DIRS = {"SAVE"}
 # 排除的后缀
-EXCLUDE_EXT = (".i64", ".idb", ".nam", ".til", ".obj", ".log")
+EXCLUDE_EXT = (".i64", ".idb", ".id0", ".id1", ".id2", ".nam", ".til",
+               ".obj", ".log", ".tmp")
 
 
 def should_skip(relpath):
