@@ -9,6 +9,17 @@ dist/test_*.exe
 hook_log.txt
 dist/hook_log.txt
 
+# 一次性逆向调试产物（分析用的临时程序/放大图/反编译缓存）
+src/test_font.c
+src/test_draw.c
+src/test_ink.c
+src/test_fontsize.c
+src/enum_font.c
+dist/enum_font.exe
+dist/fontsize_out.txt
+docs/shot2_*.png
+docs/sub_494430.json
+
 # 打包出来的游戏 zip（体积太大，且含第三方游戏资源，不入库）
 dist/*.zip
 

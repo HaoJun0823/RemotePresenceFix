@@ -17,6 +17,7 @@
 | 文字不显示 | 同上：动态拼装的字符串在 CP936 下解成垃圾码点；静态 GDI 文本因字体本身就是 Big5 反而正常 | 同上 | **已落地并通过自测** |
 | 音频依赖 CD | 启动逻辑只在 `SND\` 下找不到 BGM/BGMWAV 子目录时才去找 CD | 在 `SND\BGMWAV\` 放 `BGMxx.DAT`（就是标准 WAV） | **已落地**，无需改 exe |
 | 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**，产出 `dist/RemoPre.exe` |
+| 英文/数字文字下缘溢出表格 | 字体 `CreateFontA(-12)` → 现代系统 `tmHeight=12`，但格子矩形只有 10px，文字溢出 2px 压线 | 壳里 hook `CreateFontA`/`CreateFontIndirectA`，`-12 → -10` | **已落地并通过自测** |
 
 ---
 
@@ -300,3 +301,69 @@ window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
 - 只注入一次，游戏后续 `LoadLibrary` 新载入的模块不会被 patch。
 - 这是进程内运行时补丁，不改 exe 文件；与 `dist/RemoPre.exe` 的窗口化字节补丁互不冲突。
 - 杀软可能把 `CreateRemoteThread` 注入报为可疑行为——这是壳的正常实现，需自行放行。
+
+---
+
+## 九、问题四：英文/数字文字下缘溢出表格（本次新增）
+
+### 现象
+
+机体详情界面里，纯 ASCII 文字（`MOVING` / `RADER` / `ATTACK` / `CONTROL`、
+机体型号 `6M6AFV`、数值 `1034 / 3200`）贴着格子底边，下缘压在表格线上，
+看起来"底部渲染不出来"。中文标签位置正常。用户确认此问题**从一开始就存在**，
+与我们的补丁无关。
+
+### 证据链
+
+1. 游戏所有字体走 `CreateFontA(-12, ..., charset=0x88, face="新細明體"Big5字节)`：
+   - `sub_416990`、`sub_41B360`（`-12` 与 `-18`）、`sub_461CD0`（`-20`）等
+   - 负号表示按字符单元格高度指定，即期望 `tmHeight=12`
+2. `sub_494430`（机体详情绘制）里 **88 次 `DrawTextA` 调用，67 次的矩形只有 10px 高**，
+   例如：
+   ```
+   rc.left=165; rc.top=317; rc.right=201; rc.bottom=327;   // 高 10px
+   DrawTextA(hdc, Buffer, strlen(Buffer), &rc, 2u);        // DT_CENTER
+   ```
+   高度分布：10px×67、12px×8、11px×3。
+3. 灰盒实测（MSVC x86 自测程序，`test_fontsize.c`）：
+
+   | `lfHeight` | `tmHeight` | `DrawText` 所需高度 | 格子 | 结论 |
+   |---|---|---|---|---|
+   | `-12`（游戏原值） | 12 | **12** | 10px | 溢出 2px |
+   | `-11` | 11 | 11 | 10px | 仍溢出 1px |
+   | `-10` | 10 | **10** | 10px | **正好装下** |
+
+4. 字体 fallback 是背景因素但不需处理：`CreateFontA` 的 face name 是 Big5 字节，
+   GDI32 内部按系统 ACP(936) 解析，找不到「新細明體」→ 回退到 **MS Gothic**。
+   中文靠字体链接系统兜底显示正常，ASCII 用 MS Gothic 字形恰好填满 12px，
+   于是"只有英文/数字贴底"。系统虽装了 `mingliub.ttc`，但没有注册常规
+   `PMingLiU`/`新細明體` 字体名（只有 `PMingLiU-ExtB` 等扩展名），
+   所以强制换字体名反而会让 ASCII 再下移 2px，更糟。
+
+### 修复
+
+不是"扩高格子"——那要改 88 处矩形且牵连整个布局。最小改动是**收敛字体高度**：
+
+在 `locale_hook.dll` 里 hook `CreateFontA` / `CreateFontIndirectA`，
+把 `lfHeight == -12` 改成 `-10`（其他字号 `-18`/`-20` 是大标题，保持原样）。
+
+自测（`test_fontfix.exe`，对比注入前后）：
+
+| | `CreateFontA(-12)` 得到的 `tmHeight` |
+|---|---|
+| 未注入 | **12**（溢出） |
+| 经壳注入 | **10**（正好装进 10px 格子） |
+
+`hook_log.txt` 会记录 `CreateFont height -12 -> -10 (fit 10px cell)`。
+
+### 可配置 / 可回退
+
+游戏目录的 `fontfix.ini`：
+
+```ini
+[fontfix]
+shrink12=1     ; 1=启用(默认)；0=关闭，恢复原版溢出表现
+```
+
+若觉得字偏小，改成 0 即可回退；也可以编辑 `locale_hook.c` 里的
+`FONT_H_FIXED`（默认 `-10`）微调到 `-11` 后重编译。

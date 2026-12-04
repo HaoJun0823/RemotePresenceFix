@@ -23,6 +23,7 @@ try {
     cl.exe /nologo /O2 /MT /LD "$src\locale_hook.c" /Fe:locale_hook.dll /Fo:locale_hook.obj /link kernel32.lib user32.lib gdi32.lib
     cl.exe /nologo /O2 /MT     "$src\launcher.c"    /Fe:RemoPreLauncher.exe /Fo:launcher.obj /link kernel32.lib user32.lib
     cl.exe /nologo /O2 /MT     "$src\test_hook.c"   /Fe:test_hook.exe /Fo:test_hook.obj /link kernel32.lib user32.lib
+    cl.exe /nologo /O2 /MT /utf-8 "$src\test_fontfix.c" /Fe:test_fontfix.exe /Fo:test_fontfix.obj /link kernel32.lib user32.lib gdi32.lib
 } finally {
     Pop-Location
 }

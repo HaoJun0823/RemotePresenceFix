@@ -124,12 +124,73 @@ static int WINAPI hookGetLocaleInfoW(LCID lcid, LCTYPE type, LPWSTR buf, int cch
     return realGetLocaleInfoW(lcid, type, buf, cch);
 }
 
+/* ---- 字体高度修正 ----
+ * 游戏按 -12 (tmHeight=12) 设计，但格子矩形只有 10px 高（IDA: 88 次 DrawTextA
+ * 中 67 次 rc 高 10px）。原版日文 Windows 上 -12 映射到 12px 点阵字体，墨迹
+ * 只有 9~10px，正好装进格子。现代系统映射到 12px TrueType，墨迹占满 12px，
+ * 底部溢出 2px 压到格子线上 -> 「文字下缘溢出表格」。
+ * 把 -12 收敛到 -10 (tmHeight=10)，让文字重新完整落进 10px 格子。
+ * 只动 -12，其他字号(-18/-20 大标题等)保持原样。
+ *
+ * 可通过同目录 fontfix.ini 调整/关闭：
+ *   [fontfix]
+ *   shrink12=1     ; 1=把 -12 改 -10 (默认)，0=关闭
+ */
+#define FONT_H_GAME    (-12)
+#define FONT_H_FIXED   (-10)
+
+static int g_shrink12 = 1;   /* 默认开启 */
+static int g_fontFixCount = 0;
+
+/* 实时记录一次字体高度修正到 hook_log.txt */
+static void LogFontFix(int oldH, int newH)
+{
+    WCHAR path[MAX_PATH], *slash;
+    HANDLE fh;
+    DWORD written;
+    char line[96];
+    int n;
+    if (!GetModuleFileNameW(g_hDll, path, MAX_PATH)) return;
+    slash = wcsrchr(path, L'\\');
+    if (!slash) return;
+    wcscpy(slash + 1, L"hook_log.txt");
+    fh = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                     OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(fh, 0, NULL, FILE_END);
+    n = wsprintfA(line, "CreateFont height %d -> %d (fit 10px cell)\r\n", oldH, newH);
+    WriteFile(fh, line, n, &written, NULL);
+    CloseHandle(fh);
+}
+
+static int FIX_HEIGHT(int h)
+{
+    if (g_shrink12 && h == FONT_H_GAME) {
+        if (g_fontFixCount < 12)   /* 避免刷屏，只记前 12 次 */
+            LogFontFix(h, FONT_H_FIXED);
+        g_fontFixCount++;
+        return FONT_H_FIXED;
+    }
+    return h;
+}
+
+static void LoadFontFixConfig(void)
+{
+    WCHAR path[MAX_PATH], *slash;
+    if (!GetModuleFileNameW(g_hDll, path, MAX_PATH)) return;
+    slash = wcsrchr(path, L'\\');
+    if (!slash) return;
+    wcscpy(slash + 1, L"fontfix.ini");
+    g_shrink12 = GetPrivateProfileIntW(L"fontfix", L"shrink12", 1, path);
+}
+
 static HFONT WINAPI hookCreateFontA(int h, int w, int esc, int orient, int weight,
                                     DWORD italic, DWORD underline, DWORD strike,
                                     DWORD charset, DWORD outp, DWORD clip,
                                     DWORD qual, DWORD pitch, LPCSTR face)
 {
     if (charset == SJIS_CHARSET) charset = BIG5_CHARSET;
+    h = FIX_HEIGHT(h);
     return realCreateFontA(h, w, esc, orient, weight, italic, underline, strike,
                            charset, outp, clip, qual, pitch, face);
 }
@@ -137,12 +198,11 @@ static HFONT WINAPI hookCreateFontA(int h, int w, int esc, int orient, int weigh
 static HFONT WINAPI hookCreateFontIndirectA(const LOGFONTA *lf)
 {
     LOGFONTA tmp;
-    if (lf && lf->lfCharSet == SJIS_CHARSET) {
-        tmp = *lf;
-        tmp.lfCharSet = BIG5_CHARSET;
-        lf = &tmp;
-    }
-    return realCreateFontIndirectA(lf);
+    if (!lf) return realCreateFontIndirectA(lf);
+    tmp = *lf;
+    if (tmp.lfCharSet == SJIS_CHARSET) tmp.lfCharSet = BIG5_CHARSET;
+    tmp.lfHeight = FIX_HEIGHT(tmp.lfHeight);
+    return realCreateFontIndirectA(&tmp);
 }
 
 /* MessageBoxA: USER32 按 CP_ACP 把 ANSI 转 UTF16，在简体系统上必然乱码。
@@ -444,6 +504,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(hModule);
 
         ResolveReals();
+        LoadFontFixConfig();
 
         /* 启动器按 PID 命名事件；找不到也不影响功能，只是启动器会等超时 */
         wsprintfW(eventName, L"Local\\RemoPreHookReady_%u", GetCurrentProcessId());
