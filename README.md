@@ -15,7 +15,7 @@
 |---|---|---|---|
 | 乱码 | 游戏本体是**繁体中文 Big5** 版；MFC/USER32 把 Big5 字节按 `CP_ACP`(936/GBK) 转成 UTF-16 | 自封装 `RemoPreLauncher.exe` + `locale_hook.dll`（IAT hook，强制 CP950） | **已落地并通过自测** |
 | 文字不显示 | 同上：动态拼装的字符串在 CP936 下解成垃圾码点；静态 GDI 文本因字体本身就是 Big5 反而正常 | 同上 | **已落地并通过自测** |
-| 音频依赖 CD | 启动逻辑只在**找不到 BGM/BGMWAV 目录**时才去找 CD | 在目录建 `BGMWAV\` 并放 `BGMxx.DAT`（就是标准 WAV） | **已落地**，无需改 exe |
+| 音频依赖 CD | 启动逻辑只在 `SND\` 下找不到 BGM/BGMWAV 子目录时才去找 CD | 在 `SND\BGMWAV\` 放 `BGMxx.DAT`（就是标准 WAV） | **已落地**，无需改 exe |
 | 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**，产出 `dist/RemoPre.exe` |
 
 ---
@@ -75,9 +75,15 @@ Big5 双字节被 CP936 当成 GBK 解释 → 码点全错 → 乱码。
 ### 调用链
 
 ```
+sub_465D80 (InitInstance) 设置路径全局：
+  dword_4F0F64 = 游戏根目录 (= exe 路径去掉 exe 名)
+  dword_4F0F58 = dword_4F0F64 + "SND\\"   ← 音频路径前缀！
+  unk_4F0F5C   = dword_4F0F64 + "TEX\\"
+  unk_4F0F60   = dword_4F0F64 + "MAPDATA\\"
+
 sub_464870 / sub_44AFB0  (窗口初始化)
   └─ sub_415B80  (BGM 管理器初始化)
-       ├─ sub_415D70(this, dword_4F0F58)   ← 检查游戏目录下是否有 BGM / BGMWAV 子目录
+       ├─ sub_415D70(this, dword_4F0F58)   ← 在 SND\ 下找 BGM / BGMWAV 子目录
        ├─ 若无 → 遍历 C:..Z:，GetDriveType==CDROM/REMOVABLE 且卷标==String1 → 用光盘上的目录
        └─ 若还无 → sub_41D6C0 → MCI CD 音轨播放器 (对象存入 *(this+3))
 ```
@@ -87,26 +93,31 @@ sub_464870 / sub_44AFB0  (窗口初始化)
 | 条件 | 路径 | 播放函数 |
 |---|---|---|
 | `*(this+3)` 非空（CD 设备） | MCI 音轨 | `sub_41D970`：`MCI_STATUS`(0x814) 查长度 + `MCI_PLAY`(0x806) |
-| `*(this+4)` 非空（BGM 目录） | `BGM\BGM%02d.DAT` | `sub_45CE60`：COM / DirectShow（MP3 路线） |
-| `dword_4F0F48` 非空（DirectSound 可用） | `BGMWAV\BGM%02d.DAT` | `sub_4373E0`：mmio 读 RIFF + DirectSound PCM |
+| `*(this+4)` 非空（BGM 目录） | `SND\BGM\BGM%02d.DAT` | `sub_45CE60`：COM / DirectShow（MP3 路线） |
+| `dword_4F0F48` 非空（DirectSound 可用） | `SND\BGMWAV\BGM%02d.DAT` | `sub_4373E0`：mmio 读 RIFF + DirectSound PCM |
+
+> **坑（本次修复）**：两个路径都相对 `dword_4F0F58`（= `SND\`），不是游戏根目录。
+> 早期版本把 `BGMWAV\` 放在游戏根，导致 `sub_415D70` 扫描 `SND\*.*` 找不到 → 静默退化到 CD → 无声。
 
 `sub_436E20` 用 `mmioDescend` 找 `RIFF`/`WAVE`/`fmt `/`data`，`sub_4373E0` 里写死 `WAVE_FORMAT_PCM=1`。
 → **BGMxx.DAT 就是标准 WAV 文件，换扩展名即可。**
 
 ### 已执行的落地操作
 
-在游戏目录新建 `BGMWAV\`，把抓轨音轨复制并重命名：
+在 `SND\` 下新建 `BGMWAV\`，把抓轨音轨复制并重命名：
 
 ```
 G:\Downloads\机甲女战士音乐修补版 ver2\extracted\TRACKS\TRACK_02.wav
-    → I:\LocalGames\Remote Presence\BGMWAV\BGM02.DAT
+    → I:\LocalGames\Remote Presence\SND\BGMWAV\BGM02.DAT
     ……
     TRACK_14.wav → BGM14.DAT
 ```
 
 共 13 首，约 457 MiB。格式核验：2 声道 / 16 bit / 44100 Hz / PCM。
 
-因为 `sub_415D70` 的目录检查发生在找光驱之前，只要 `BGMWAV\` 存在，游戏**根本不会再碰 CD**，exe 无需任何修改。
+因为 `sub_415D70` 的目录检查发生在找光驱之前，只要 `SND\BGMWAV\` 存在，游戏**根本不会再碰 CD**，exe 无需任何修改。
+
+> 2026-12-04 更正：最初误放在游戏根目录，游戏检测不到（扫描的是 `SND\*.*`），已移至 `SND\BGMWAV\`。
 
 曲目号对应关系由 `sub_464F00` 中的 `sub_415EE0(dword_4F0F4C, 2, 1)` 等调用确认：内部曲目号从 2 起，与抓轨文件名 `TRACK_02…14` 一致。
 
