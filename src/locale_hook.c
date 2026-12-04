@@ -51,6 +51,7 @@ typedef HWND   (WINAPI *FN_CREATEWINDOWEXW)(DWORD, LPCWSTR, LPCWSTR, DWORD,
                                             HINSTANCE, LPVOID);
 typedef int    (WINAPI *FN_GETMENUSTRINGA)(HMENU, UINT, LPSTR, int, UINT);
 typedef int    (WINAPI *FN_GETMENUSTRINGW)(HMENU, UINT, LPWSTR, int, UINT);
+typedef int    (WINAPI *FN_DRAWTEXTA)(HDC, LPCSTR, int, LPRECT, UINT);
 
 static FN_MB2WC             realMB2WC;
 static FN_WC2MB             realWC2MB;
@@ -66,6 +67,7 @@ static FN_SETWINDOWTEXTW    realSetWindowTextW;
 static FN_CREATEWINDOWEXW   realCreateWindowExW;
 static FN_GETMENUSTRINGW    realGetMenuStringW;
 static FN_GETMENUSTRINGA    realGetMenuStringA;
+static FN_DRAWTEXTA         realDrawTextA;
 
 /* ---- hook 实现 ---- */
 static UINT WINAPI hookGetACP(void) { return TARGET_CP; }
@@ -137,10 +139,14 @@ static int WINAPI hookGetLocaleInfoW(LCID lcid, LCTYPE type, LPWSTR buf, int cch
  *   shrink12=1     ; 1=把 -12 改 -10 (默认)，0=关闭
  */
 #define FONT_H_GAME    (-12)
+#define FONT_H_GAME2   (-11)   /* 四个状态标签专用字体 ho：IDA 0x465B74 push -11 */
 #define FONT_H_FIXED   (-10)
 
 static int g_shrink12 = 1;   /* 默认开启 */
+static int g_shrink11 = 1;   /* -11 -> -10，专治状态标签贴底 */
+static int g_statusLift = 1; /* DrawText 矩形上移 px，0=关闭 */
 static int g_fontFixCount = 0;
+static int g_statusDrawLogged = 0;
 
 /* 实时记录一次字体高度修正到 hook_log.txt */
 static void LogFontFix(int oldH, int newH)
@@ -163,9 +169,35 @@ static void LogFontFix(int oldH, int newH)
     CloseHandle(fh);
 }
 
+/* 状态标签的 DrawText 修正只记录一次，供 hook_log.txt 验证 */
+static void LogStatusDraw(void)
+{
+    WCHAR path[MAX_PATH], *slash;
+    HANDLE fh;
+    DWORD written;
+    char line[96];
+    int n;
+    if (g_statusDrawLogged) return;
+    g_statusDrawLogged = 1;
+    if (!GetModuleFileNameW(g_hDll, path, MAX_PATH)) return;
+    slash = wcsrchr(path, L'\\');
+    if (!slash) return;
+    wcscpy(slash + 1, L"hook_log.txt");
+    fh = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                     OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(fh, 0, NULL, FILE_END);
+    n = wsprintfA(line, "status label DrawText rect top -= %d\r\n", g_statusLift);
+    WriteFile(fh, line, n, &written, NULL);
+    CloseHandle(fh);
+}
+
 static int FIX_HEIGHT(int h)
 {
-    if (g_shrink12 && h == FONT_H_GAME) {
+    int fixed = 0;
+    if (g_shrink12 && h == FONT_H_GAME) fixed = 1;
+    if (g_shrink11 && h == FONT_H_GAME2) fixed = 1;
+    if (fixed) {
         if (g_fontFixCount < 12)   /* 避免刷屏，只记前 12 次 */
             LogFontFix(h, FONT_H_FIXED);
         g_fontFixCount++;
@@ -181,7 +213,11 @@ static void LoadFontFixConfig(void)
     slash = wcsrchr(path, L'\\');
     if (!slash) return;
     wcscpy(slash + 1, L"fontfix.ini");
-    g_shrink12 = GetPrivateProfileIntW(L"fontfix", L"shrink12", 1, path);
+    g_shrink12   = GetPrivateProfileIntW(L"fontfix", L"shrink12",   1, path);
+    g_shrink11   = GetPrivateProfileIntW(L"fontfix", L"shrink11",   1, path);
+    g_statusLift = GetPrivateProfileIntW(L"fontfix", L"statusLift", 1, path);
+    if (g_statusLift < 0) g_statusLift = 0;
+    if (g_statusLift > 3) g_statusLift = 3;
 }
 
 static HFONT WINAPI hookCreateFontA(int h, int w, int esc, int orient, int weight,
@@ -349,6 +385,35 @@ static HWND WINAPI hookCreateWindowExA(DWORD exStyle, LPCSTR className, LPCSTR w
     return ret;
 }
 
+/* sub_494430 里四个状态标签用固定 9px 高矩形绘制：
+ *   rc.top = 352/362, rc.bottom = 361/371
+ * 字体 ho 是 CreateFontA(-11, weight=700, "新細明體")，tmAscent=11，
+ * 于是文字基线落在格子底边、下缘被裁。这里只对这四个确切字符串
+ * 把矩形上移 1px（可在 fontfix.ini 里用 statusLift 调整/关闭）。
+ * 不改变背景色块（那是 ExtTextOutA 画的），所以布局完全不受影响。 */
+static int WINAPI hookDrawTextA(HDC hdc, LPCSTR text, int cch,
+                                LPRECT lprc, UINT format)
+{
+    RECT rc;
+    int n, hit = 0;
+
+    if (realDrawTextA && text && lprc && g_statusLift > 0) {
+        n = (cch == -1) ? (int)strlen(text) : cch;
+        if (n == 6 && memcmp(text, "MOVING", 6) == 0) hit = 1;
+        else if (n == 6 && memcmp(text, "ATTACK", 6) == 0) hit = 1;
+        else if (n == 5 && memcmp(text, "RADER", 5) == 0) hit = 1;
+        else if (n == 7 && memcmp(text, "CONTROL", 7) == 0) hit = 1;
+
+        if (hit) {
+            LogStatusDraw();
+            rc = *lprc;
+            rc.top -= g_statusLift;
+            return realDrawTextA(hdc, text, cch, &rc, format);
+        }
+    }
+    return realDrawTextA ? realDrawTextA(hdc, text, cch, lprc, format) : 0;
+}
+
 /* ---- IAT 改写 ---- */
 typedef struct {
     const char *dll;
@@ -376,6 +441,7 @@ static const HOOK_ENTRY g_hooks[] = {
     { "USER32.dll",   "SetWindowTextA",         hookSetWindowTextA },
     { "USER32.dll",   "CreateWindowExA",        hookCreateWindowExA },
     { "USER32.dll",   "GetMenuStringA",         hookGetMenuStringA },
+    { "USER32.dll",   "DrawTextA",              hookDrawTextA },
 };
 
 static int PatchOneIAT(HMODULE mod, const HOOK_ENTRY *e)
@@ -493,6 +559,7 @@ static void ResolveReals(void)
     realCreateWindowExW = (FN_CREATEWINDOWEXW)GetProcAddress(usr, "CreateWindowExW");
     realGetMenuStringA  = (FN_GETMENUSTRINGA)GetProcAddress(usr, "GetMenuStringA");
     realGetMenuStringW  = (FN_GETMENUSTRINGW)GetProcAddress(usr, "GetMenuStringW");
+    realDrawTextA       = (FN_DRAWTEXTA)GetProcAddress(usr, "DrawTextA");
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)

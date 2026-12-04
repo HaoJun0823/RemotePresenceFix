@@ -17,7 +17,7 @@
 | 文字不显示 | 同上：动态拼装的字符串在 CP936 下解成垃圾码点；静态 GDI 文本因字体本身就是 Big5 反而正常 | 同上 | **已落地并通过自测** |
 | 音频依赖 CD | 启动逻辑只在 `SND\` 下找不到 BGM/BGMWAV 子目录时才去找 CD | 在 `SND\BGMWAV\` 放 `BGMxx.DAT`（就是标准 WAV） | **已落地**，无需改 exe |
 | 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**，产出 `dist/RemoPre.exe` |
-| 英文/数字文字下缘溢出表格 | 字体 `CreateFontA(-12)` → 现代系统 `tmHeight=12`，但格子矩形只有 10px，文字溢出 2px 压线 | 壳里 hook `CreateFontA`/`CreateFontIndirectA`，`-12 → -10` | **已落地并通过自测** |
+| 英文/数字文字下缘溢出表格 | 真实字体是 `CreateFontA(-12/-11)` + Big5 face → 现代系统 `tmHeight=15/13`，远超格子 9~10px；底部四标签专用 `ho=-11` 粗体 `tmAscent=11` 贴底 | 壳里 hook `CreateFontA`/`CreateFontIndirectA`：`-12/-11 → -10`；并对四个状态标签的 `DrawTextA` 矩形上移 1px | **已落地并通过自测** |
 
 ---
 
@@ -315,24 +315,29 @@ window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
 
 ### 证据链
 
-1. 游戏所有字体走 `CreateFontA(-12, ..., charset=0x88, face="新細明體"Big5字节)`：
-   - `sub_416990`、`sub_41B360`（`-12` 与 `-18`）、`sub_461CD0`（`-20`）等
-   - 负号表示按字符单元格高度指定，即期望 `tmHeight=12`
-2. `sub_494430`（机体详情绘制）里 **88 次 `DrawTextA` 调用，67 次的矩形只有 10px 高**，
-   例如：
+1. 字体不是统一的 `-12`。全局字体表在 `0x465B10` 一带（`CWinApp` 构造附近）：
+   - `ho` @ `0x4F0F38`：`CreateFontA(**-11**, weight=0x2BC=700, charset=0x88, face=pszFaceName)` — `push 0FFFFFFF5h` @ `0x465B74`
+   - `dword_4F0F34/30/2C/28`：`-12`（400/700 各两支）
+   - `dword_4F0F24` / `h`：`-15`（face=`byte_4DBB2C`）
+   - `ho` 全程序只有一处读取：`0x49858E` 的 `SelectObject(hdcDst, ho)`，紧接着就是四个状态标签的绘制循环。
+2. `sub_494430`（机体详情绘制）里，四个状态标签走**固定坐标**、且格子只有 9px 高：
    ```
-   rc.left=165; rc.top=317; rc.right=201; rc.bottom=327;   // 高 10px
-   DrawTextA(hdc, Buffer, strlen(Buffer), &rc, 2u);        // DT_CENTER
+   rc.left   = (i/2)*64 + 1;  rc.right = (i/2+1)*64;
+   rc.top    = (i%2)*10 + 352; rc.bottom = (i%2)*10 + 361;   // 高 9px
+   DrawTextA(hdc, off_4F07AC[i], ..., &rc, DT_CENTER);       // 0x4985A2
+   // off_4F07AC = { MOVING, ATTACK, RADER, CONTROL }
    ```
-   高度分布：10px×67、12px×8、11px×3。
-3. 灰盒实测（MSVC x86 自测程序，`test_fontsize.c`）：
+   整块位置不随数据变化——两张截图的表格横线完全对齐（只差截图整体 6px 位移）。
+3. **早期自测用错了字体名**（写的是 `"MS Gothic"`），导致误判 `-12 → tmHeight=12`。
+   改用游戏真正的 Big5 字节 face「新細明體」`B7 73 B2 D3 A9 FA C5 E9` + charset 0x88 实测：
 
-   | `lfHeight` | `tmHeight` | `DrawText` 所需高度 | 格子 | 结论 |
-   |---|---|---|---|---|
-   | `-12`（游戏原值） | 12 | **12** | 10px | 溢出 2px |
-   | `-11` | 11 | 11 | 10px | 仍溢出 1px |
-   | `-10` | 10 | **10** | 10px | **正好装下** |
+   | `lfHeight` | `tmHeight` | `tmAscent` | 9px 格子里 ink y（DrawText 实测） |
+   |---|---|---|---|
+   | `-12`（原值） | **15** | 12 | 14..18 |
+   | `-11`（`ho` 原值） | **13** | **11** | **13..18（贴底）** |
+   | `-10`（修正后） | 12 | 10 | 13..18 → 上移后 12..18 |
 
+   所以 `-11` 的 `tmAscent=11` 才是"有数据时贴底"的直接原因；我们旧 hook 只处理 `-12`，`ho` 完全没被碰到。
 4. 字体 fallback 是背景因素但不需处理：`CreateFontA` 的 face name 是 Big5 字节，
    GDI32 内部按系统 ACP(936) 解析，找不到「新細明體」→ 回退到 **MS Gothic**。
    中文靠字体链接系统兜底显示正常，ASCII 用 MS Gothic 字形恰好填满 12px，
@@ -340,21 +345,25 @@ window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
    `PMingLiU`/`新細明體` 字体名（只有 `PMingLiU-ExtB` 等扩展名），
    所以强制换字体名反而会让 ASCII 再下移 2px，更糟。
 
-### 修复
+### 修复（第二轮，本次更正）
 
-不是"扩高格子"——那要改 88 处矩形且牵连整个布局。最小改动是**收敛字体高度**：
+不是"扩高格子"——那要改 88 处矩形且牵连整个布局。两处定向修正，都在 `locale_hook.dll`：
 
-在 `locale_hook.dll` 里 hook `CreateFontA` / `CreateFontIndirectA`，
-把 `lfHeight == -12` 改成 `-10`（其他字号 `-18`/`-20` 是大标题，保持原样）。
+1. `CreateFontA` / `CreateFontIndirectA` 的 `-12 → -10` **保留**；
+   另加 `-11 → -10`，专门收敛状态标签的 `ho`。因为 `ho` 全程序只用于这四个标签，
+   改动不会波及别处的 UI。
+2. 新增 `DrawTextA` IAT hook：仅当字符串**精确等于** `MOVING` / `ATTACK` / `RADER` / `CONTROL`
+   时，把传入矩形复制一份、`rc.top -= 1` 再调原函数。背景色块是 `ExtTextOutA` 画的，
+   不碰它，所以格子布局完全不变，只是文字上移 1px。
 
-自测（`test_fontfix.exe`，对比注入前后）：
+自测（`test_fontfix.exe` + `test_status.exe`，用游戏真实 face 字节）：
 
-| | `CreateFontA(-12)` 得到的 `tmHeight` |
-|---|---|
-| 未注入 | **12**（溢出） |
-| 经壳注入 | **10**（正好装进 10px 格子） |
+| | `-12` tmHeight/ascent | `-11` tmHeight/ascent | CONTROL ink y（9px 格子 10..19） |
+|---|---|---|---|
+| 未注入 | 15 / 12 | 13 / 11 | 13..18（贴底） |
+| 经壳注入 | 12 / 10 | 12 / 10 | **12..18** |
 
-`hook_log.txt` 会记录 `CreateFont height -12 -> -10 (fit 10px cell)`。
+`hook_log.txt` 会记录 `CreateFont height -11 -> -10` 和 `status label DrawText rect top -= 1`。
 
 ### 可配置 / 可回退
 
@@ -362,8 +371,9 @@ window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
 
 ```ini
 [fontfix]
-shrink12=1     ; 1=启用(默认)；0=关闭，恢复原版溢出表现
+shrink12=1     ; -12 -> -10，默认 1
+shrink11=1     ; -11 -> -10（状态标签），默认 1
+statusLift=1   ; 状态标签矩形上移像素，0~3，默认 1
 ```
 
-若觉得字偏小，改成 0 即可回退；也可以编辑 `locale_hook.c` 里的
-`FONT_H_FIXED`（默认 `-10`）微调到 `-11` 后重编译。
+三项都改成 0 即完全回退原版表现。也可改 `locale_hook.c` 里的 `FONT_H_FIXED` / `g_statusLift` 后重编译。
