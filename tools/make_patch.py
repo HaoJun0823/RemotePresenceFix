@@ -30,6 +30,15 @@ PATCHES = [
     (0xD8EEC, bytes.fromhex("91 53 91 CC 83 7D 83 62 83 76"),
               bytes.fromhex("A5 FE C5 E9 A6 61 B9 CF 00"),
               "全体マップ(SJIS) -> 全體地圖(Big5)"),
+    # 最后一关「鎮壓」灰色 bug。
+    # 繁中版 sub_486330（VA 0x486330 / 文件 0x86330）比日版 sub_485C40 多了一段
+    #   cmp byte [edx+0CEh],1 ; jnz +8 ; xor eax,eax ; add esp,10h ; retn 4
+    # 玩家可控单位的 byte206 正是 1，导致「鎮壓」无条件返回 FALSE（灰色），
+    # 后面的 PtInRect(190,6,237,25) 平台区域判定永远走不到。
+    # 日版没有这段检查，直接做区域判定。
+    # 把 jnz(0x75) 改成 jmp(0xEB) 即可 1 字节无条件跳过，完全对齐日版行为。
+    (0x86341, b"\x75", b"\xEB",
+     "sub_486330: jnz -> jmp, skip bogus byte206==1 early return (JP parity)"),
 ]
 
 

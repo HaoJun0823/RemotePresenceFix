@@ -18,6 +18,7 @@
 | 音频依赖 CD | 启动逻辑只在 `SND\` 下找不到 BGM/BGMWAV 子目录时才去找 CD | 在 `SND\BGMWAV\` 放 `BGMxx.DAT`（就是标准 WAV） | **已落地**，无需改 exe |
 | 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**，产出 `dist/RemoPre.exe` |
 | 英文/数字文字下缘溢出表格 | 真实字体是 `CreateFontA(-12/-11)` + Big5 face → 现代系统 `tmHeight=15/13`，远超格子 9~10px；底部四标签专用 `ho=-11` 粗体 `tmAscent=11` 贴底 | 壳里 hook `CreateFontA`/`CreateFontIndirectA`：`-12/-11 → -10`；并对四个状态标签的 `DrawTextA` 矩形上移 2px | **已落地并通过自测** |
+| 最后一关「鎮壓」指令灰色，无法通关 | 繁中版 `sub_486330` 比日版多一条 `byte206==1 → return FALSE` 前置检查，玩家单位恰好满足该条件，平台区域判定 `PtInRect(190,6,237,25)` 永远走不到 | 文件偏移 `0x86341`：`jnz(75) → jmp(EB)`，1 字节，完全对齐日版逻辑 | **已落地并通过反编译验证** |
 
 ---
 
@@ -377,3 +378,59 @@ statusLift=2   ; 状态标签矩形上移像素，0~3，默认 2
 ```
 
 三项都改成 0 即完全回退原版表现。也可改 `locale_hook.c` 里的 `FONT_H_FIXED` / `g_statusLift` 后重编译。
+
+---
+
+## 十、问题五：最后一关「鎮壓」指令灰色（本次新增）
+
+### 现象
+
+最后一关把指挥车开进目标平台后，右键菜单最后一项「鎮壓」是灰色，无法点击通关。
+日版老版本同位置显示「制圧」且可点击。用户确认「区域就是这个单独的平台内都算」。
+
+### 对照逆向（繁中版 vs 日版）
+
+日版样本已入库：`reference/RemoPre_JP_SJIS.exe`（MD5 `838797bb…`，「制圧」SJIS 58 处）。
+
+| | 繁中版 | 日版 |
+|---|---|---|
+| 菜单构建 | `sub_406060` | `sub_4060B0` |
+| 「鎮壓/制圧」对象构造 | `sub_4860A0` | `sub_4859B0` |
+| 该对象虚表 | `off_4CBE18` | `off_4CBE10` |
+| 指令可否执行的虚方法 | `+56` → `sub_486330` | `+100` → `sub_485C40` |
+
+两个函数其余部分完全一致，只有繁中版多出一段：
+
+```asm
+mov  edx, [eax+0Bh]              ; 单位数据指针
+cmp  byte ptr [edx+0CEh], 1      ; byte206 == 1 ?
+jnz  short loc_48634B            ; !=1 才继续
+xor  eax, eax                    ; ==1 → 直接 FALSE（菜单置灰）
+add  esp, 10h
+retn 4
+loc_48634B:
+; rc = {190, 6, 237, 25}; pt = {unit.x(+8), unit.y(+0Ah)}
+call PtInRect                    ; 目标平台区域判定
+```
+
+而 `sub_406060` 多处用 `byte[unit+0CEh] == 1` 表示「己方可操作」，
+玩家单位恰好满足 → 无条件返回 FALSE，后面的 `PtInRect` 永远走不到。
+
+### 修复
+
+最小改动：文件偏移 `0x86341`（VA `0x486341`）把 `jnz(0x75)` 改成 `jmp(0xEB)`，
+无条件跳过错误前置检查。其余字节不动，文件大小不变。
+
+已用 IDA 反编译新 exe 验证，`sub_486330` 逻辑与日版 `sub_485C40` 一致：
+
+```c
+if (a1) {
+    rc = {190, 6, 237, 25};
+    pt = {unit.x, unit.y};
+    return PtInRect(&rc, pt);
+}
+return a1;
+```
+
+补丁已写入 `tools/make_patch.py`，重新生成后新 MD5 `bbc0646903a924f61f7efb870b1faa28`。
+该项**在 exe 本体**，不经过注入 DLL，也不受 `fontfix.ini` 影响；想回退可把原版 `RemoPre.exe` 改名后直接用。
