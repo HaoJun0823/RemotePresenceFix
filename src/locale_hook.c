@@ -52,6 +52,8 @@ typedef HWND   (WINAPI *FN_CREATEWINDOWEXW)(DWORD, LPCWSTR, LPCWSTR, DWORD,
 typedef int    (WINAPI *FN_GETMENUSTRINGA)(HMENU, UINT, LPSTR, int, UINT);
 typedef int    (WINAPI *FN_GETMENUSTRINGW)(HMENU, UINT, LPWSTR, int, UINT);
 typedef int    (WINAPI *FN_DRAWTEXTA)(HDC, LPCSTR, int, LPRECT, UINT);
+typedef LRESULT (WINAPI *FN_SENDMESSAGEA)(HWND, UINT, WPARAM, LPARAM);
+typedef LRESULT (WINAPI *FN_SENDMESSAGEW)(HWND, UINT, WPARAM, LPARAM);
 
 static FN_MB2WC             realMB2WC;
 static FN_WC2MB             realWC2MB;
@@ -68,6 +70,8 @@ static FN_CREATEWINDOWEXW   realCreateWindowExW;
 static FN_GETMENUSTRINGW    realGetMenuStringW;
 static FN_GETMENUSTRINGA    realGetMenuStringA;
 static FN_DRAWTEXTA         realDrawTextA;
+static FN_SENDMESSAGEA      realSendMessageA;
+static FN_SENDMESSAGEW      realSendMessageW;
 
 /* ---- hook 实现 ---- */
 static UINT WINAPI hookGetACP(void) { return TARGET_CP; }
@@ -147,6 +151,8 @@ static int g_shrink11 = 1;   /* -11 -> -10，专治状态标签贴底 */
 static int g_statusLift = 2; /* DrawText 矩形上移 px，0=关闭；2 时 9px 格上下各留 2px */
 static int g_fontFixCount = 0;
 static int g_statusDrawLogged = 0;
+static int g_listboxFix = 1;        /* fontfix.ini: listBoxFix，原生列表控件 Big5->Unicode */
+static int g_listboxFixLogged = 0;
 
 /* 实时记录一次字体高度修正到 hook_log.txt */
 static void LogFontFix(int oldH, int newH)
@@ -218,6 +224,7 @@ static void LoadFontFixConfig(void)
     g_statusLift = GetPrivateProfileIntW(L"fontfix", L"statusLift", 2, path);
     if (g_statusLift < 0) g_statusLift = 0;
     if (g_statusLift > 3) g_statusLift = 3;
+    g_listboxFix = GetPrivateProfileIntW(L"fontfix", L"listBoxFix", 1, path);
 }
 
 static HFONT WINAPI hookCreateFontA(int h, int w, int esc, int orient, int weight,
@@ -284,6 +291,83 @@ static LPWSTR Big5ToWide(LPCSTR s)
     if (!w) return NULL;
     if (realMB2WC(TARGET_CP, 0, s, -1, w, n) <= 0) { LocalFree(w); return NULL; }
     return w;
+}
+
+/* 原生 ListBox 的乱码修复：
+ *
+ * RGT 選擇对话框（sub_49A0xx，虚表 off_4CD038）用
+ *   SendMessageA(hList, LB_ADDSTRING, 0, (LPCSTR)Big5字符串)
+ * 添加列表项（IDA 0x49A376 / 0x49A3D4）。ListBox 是系统控件，
+ * USER32 内部按系统 ACP(936) 把 ANSI 项转成 UTF-16 存储，
+ * 于是 Big5 的「第1小隊」(B2 C4 31 A4 70 B6 A4) 被按 GBK 解读成
+ * 「材1釘」之类，显示为乱码。
+ *
+ * 这里在 A 版本入口把项文本按 CP950 转成 UTF-16，改调 SendMessageW，
+ * 让列表控件直接拿到正确的 Unicode 项。只处理 LB_ADDSTRING /
+ * LB_INSERTSTRING 且文本含高位字节（Big5 汉字）的情况，纯 ASCII 项原样放行。
+ */
+static int HasHighByte(LPCSTR s)
+{
+    if (!s) return 0;
+    for (; *s; s++) {
+        if ((unsigned char)*s >= 0x80) return 1;
+    }
+    return 0;
+}
+
+static void LogListBoxFix(LPCSTR s, LPWSTR w)
+{
+    char line[256];
+    int n = 0, i;
+    WCHAR path[MAX_PATH], *slash;
+    HANDLE fh;
+    DWORD written;
+
+    if (!g_listboxFixLogged) {
+        n += wsprintfA(line + n, "ListBox item Big5->Unicode via SendMessageW\r\n");
+        g_listboxFixLogged = 1;
+        if (s && w) {
+            n += wsprintfA(line + n, "  raw:");
+            for (i = 0; s[i] && i < 14; i++)
+                n += wsprintfA(line + n, " %02X", (unsigned char)s[i]);
+            n += wsprintfA(line + n, " -> U+");
+            for (i = 0; w[i] && i < 8; i++)
+                n += wsprintfA(line + n, "%s%04X", i ? " " : "", (unsigned)w[i]);
+            n += wsprintfA(line + n, "\r\n");
+        }
+        if (GetModuleFileNameW(g_hDll, path, MAX_PATH)) {
+            slash = wcsrchr(path, L'\\');
+            if (slash) {
+                wcscpy(slash + 1, L"hook_log.txt");
+                fh = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (fh != INVALID_HANDLE_VALUE) {
+                    SetFilePointer(fh, 0, NULL, FILE_END);
+                    WriteFile(fh, line, n, &written, NULL);
+                    CloseHandle(fh);
+                }
+            }
+        }
+    }
+}
+
+static LRESULT WINAPI hookSendMessageA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
+{
+    if (g_listboxFix && realSendMessageW &&
+        (Msg == LB_ADDSTRING || Msg == LB_INSERTSTRING) && lParam) {
+        LPCSTR s = (LPCSTR)lParam;
+        if (HasHighByte(s)) {
+            LPWSTR w = Big5ToWide(s);
+            if (w) {
+                LRESULT r;
+                LogListBoxFix(s, w);
+                r = realSendMessageW(hWnd, Msg, wParam, (LPARAM)w);
+                LocalFree(w);
+                return r;
+            }
+        }
+    }
+    return realSendMessageA ? realSendMessageA(hWnd, Msg, wParam, lParam) : 0;
 }
 
 /* 记录标题栏转换过程，写到 hook_log.txt 供验证 */
@@ -442,6 +526,7 @@ static const HOOK_ENTRY g_hooks[] = {
     { "USER32.dll",   "CreateWindowExA",        hookCreateWindowExA },
     { "USER32.dll",   "GetMenuStringA",         hookGetMenuStringA },
     { "USER32.dll",   "DrawTextA",              hookDrawTextA },
+    { "USER32.dll",   "SendMessageA",           hookSendMessageA },
 };
 
 static int PatchOneIAT(HMODULE mod, const HOOK_ENTRY *e)
@@ -560,6 +645,8 @@ static void ResolveReals(void)
     realGetMenuStringA  = (FN_GETMENUSTRINGA)GetProcAddress(usr, "GetMenuStringA");
     realGetMenuStringW  = (FN_GETMENUSTRINGW)GetProcAddress(usr, "GetMenuStringW");
     realDrawTextA       = (FN_DRAWTEXTA)GetProcAddress(usr, "DrawTextA");
+    realSendMessageA    = (FN_SENDMESSAGEA)GetProcAddress(usr, "SendMessageA");
+    realSendMessageW    = (FN_SENDMESSAGEW)GetProcAddress(usr, "SendMessageW");
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)

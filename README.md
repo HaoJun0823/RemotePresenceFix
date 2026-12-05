@@ -375,9 +375,11 @@ window title raw bytes: 91 53 91 CC 83 7D 83 62 83 76 -> U+E4FB E552 F02F F014
 shrink12=1     ; -12 -> -10，默认 1
 shrink11=1     ; -11 -> -10（状态标签），默认 1
 statusLift=2   ; 状态标签矩形上移像素，0~3，默认 2
+listBoxFix=1   ; 原生 ListBox 项 Big5->Unicode，默认 1（见第十节）
 ```
 
-三项都改成 0 即完全回退原版表现。也可改 `locale_hook.c` 里的 `FONT_H_FIXED` / `g_statusLift` 后重编译。
+三项字体相关改成 0 即完全回退原版表现。`listBoxFix` 单独控制列表乱码修复。
+也可改 `locale_hook.c` 里的 `FONT_H_FIXED` / `g_statusLift` 后重编译。
 
 ---
 
@@ -434,3 +436,56 @@ return a1;
 
 补丁已写入 `tools/make_patch.py`，重新生成后新 MD5 `bbc0646903a924f61f7efb870b1faa28`。
 该项**在 exe 本体**，不经过注入 DLL，也不受 `fontfix.ini` 影响；想回退可把原版 `RemoPre.exe` 改名后直接用。
+
+---
+
+## 十一、问题六：RGT 選擇右侧列表乱码（本次新增）
+
+### 现象
+
+点「部隊編成」→ 点小队里机体空白处添加机体，弹出「RGT 的選擇」对话框。
+右侧机体列表本应显示「第1小隊 第1分隊」「剩下了7機」，实际显示成
+「材 訂 材 お訂」这类汉字/假名混杂的乱码。日版同界面正常。
+
+### 证据链
+
+1. 先把乱码形态做编码互解实验，确认是**编码错位**而非缺字：
+   - Big5 `第1小隊 第1分隊` = `B2 C4 31 A4 70 B6 A4 20 B2 C4 31 A4 C0 B6 A4`
+   - 按 GBK(cp936) 解 → `材1釘 材1だ釘`（`B2 C4→材`、`B6 A4→釘`、`A4 C0→だ`），与截图字形一致。
+2. IDA 确认 exe 内字符串表在 `0x4F0A2C` 起：`第-分隊`/`第%d分隊`/`第-小隊`/`第%d小隊`，全是标准 Big5。
+3. 全局字体 `0x465BA6` 等 7 个 `CreateFontA` 全是 `charset=0x88`（BIG5），字体名 `pszFaceName` = Big5 的「新細明體」，不是字体问题。
+4. 用 GDI 实测：把 Big5 字节直接交给 `DrawTextA` + `charset=0x88` 字体，**渲染正常**。所以自绘路径没问题。
+5. 真正的路径在 RGT 对话框类（虚表 `off_4CD038`）`sub_49A0xx`：
+
+```asm
+mov  ecx, [ebx+0DAh]        ; ListBox 句柄
+push eax; lParam            ; Big5 字符串「第1小隊 第1分隊」
+push 0; wParam
+push 180h; Msg              ; LB_ADDSTRING
+push ecx; hWnd
+call ds:SendMessageA        ; ← 原生控件按系统 ACP(936) 解读
+```
+
+   0x49A376 与 0x49A3D4 两处 `LB_ADDSTRING`。原生 ListBox 是 USER32 控件，
+   USER32 内部把 A 版本项文本按系统 ACP(936) 转 UTF-16 存储：
+   `B2 C4 31 A4 70 B6 A4` → `U+6750(材) U+0031 U+E616 U+9489(釘)`，正是截图乱码。
+
+### 修复
+
+在 `locale_hook.dll` 里 hook `SendMessageA`：
+仅当 `Msg == LB_ADDSTRING / LB_INSERTSTRING` 且项文本含高位字节时，
+按 CP950 把 Big5 转成 UTF-16，改调 `SendMessageW`。纯 ASCII 项原样放行。
+列表控件直接拿到正确 Unicode，显示与系统区域设置无关。
+
+自测（`test_listbox.exe`，创建一个原生 ListBox 加 Big5 项后 `LB_GETTEXTW` 读回）：
+
+| | 读回码点 |
+|---|---|
+| 未注入 | `U+6750 U+0031 U+E616 U+9489`（材 1 釘） |
+| 经壳注入 | `U+7B2C U+0031 U+5C0F U+968A`（第 1 小隊） |
+
+`hook_log.txt` 会记录 `ListBox item Big5->Unicode via SendMessageW` 及原始字节→码点。
+
+### 可配置 / 可回退
+
+`fontfix.ini` 的 `listBoxFix=0` 可关闭，恢复原版乱码表现。
