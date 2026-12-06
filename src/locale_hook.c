@@ -280,17 +280,23 @@ static int WINAPI hookMessageBoxExA(HWND hWnd, LPCSTR text, LPCSTR caption,
 /* 标题栏：USER32 内部用系统 ANSI 代码页把 ANSI 标题转成 UTF-16 存起来，
  * 不经过我们 hook 的 MultiByteToWideChar 导出，所以必须拦 A 版本调用点。
  * 这里显式按 CP950 转换后调用 W 版本。 */
-static LPWSTR Big5ToWide(LPCSTR s)
+static LPWSTR Big5ToWideN(LPCSTR s, int maxBytes)
 {
     int n;
     LPWSTR w;
     if (!s) return NULL;
-    n = realMB2WC(TARGET_CP, 0, s, -1, NULL, 0);
+    /* 显式给出字节数上限，避免 -1 在字符串无 NUL 时无限读 */
+    n = realMB2WC(TARGET_CP, 0, s, maxBytes, NULL, 0);
     if (n <= 0) return NULL;
     w = (LPWSTR)LocalAlloc(LMEM_FIXED, (size_t)n * sizeof(WCHAR));
     if (!w) return NULL;
-    if (realMB2WC(TARGET_CP, 0, s, -1, w, n) <= 0) { LocalFree(w); return NULL; }
+    if (realMB2WC(TARGET_CP, 0, s, maxBytes, w, n) <= 0) { LocalFree(w); return NULL; }
     return w;
+}
+
+static LPWSTR Big5ToWide(LPCSTR s)
+{
+    return Big5ToWideN(s, -1);
 }
 
 /* 原生 ListBox 的乱码修复：
@@ -306,13 +312,20 @@ static LPWSTR Big5ToWide(LPCSTR s)
  * 让列表控件直接拿到正确的 Unicode 项。只处理 LB_ADDSTRING /
  * LB_INSERTSTRING 且文本含高位字节（Big5 汉字）的情况，纯 ASCII 项原样放行。
  */
+/* C0000005 防护：最多扫 512 字节。若 lParam 实际不是字符串指针，
+ * 无上限的 strlen 式扫描会一路读到未提交页触发访问违规。 */
+#define LB_STR_SCAN_MAX  512
+
 static int HasHighByte(LPCSTR s)
 {
+    int i;
     if (!s) return 0;
-    for (; *s; s++) {
-        if ((unsigned char)*s >= 0x80) return 1;
+    for (i = 0; i < LB_STR_SCAN_MAX; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0) return 0;
+        if (c >= 0x80) return 1;
     }
-    return 0;
+    return 0;   /* 超过上限仍无 NUL：视为非字符串，放行原路径 */
 }
 
 static void LogListBoxFix(LPCSTR s, LPWSTR w)
@@ -355,15 +368,25 @@ static LRESULT WINAPI hookSendMessageA(HWND hWnd, UINT Msg, WPARAM wParam, LPARA
 {
     if (g_listboxFix && realSendMessageW &&
         (Msg == LB_ADDSTRING || Msg == LB_INSERTSTRING) && lParam) {
-        LPCSTR s = (LPCSTR)lParam;
-        if (HasHighByte(s)) {
-            LPWSTR w = Big5ToWide(s);
-            if (w) {
-                LRESULT r;
-                LogListBoxFix(s, w);
-                r = realSendMessageW(hWnd, Msg, wParam, (LPARAM)w);
-                LocalFree(w);
-                return r;
+        /* C0000005 防护：
+         * LB_ADDSTRING(0x180) 与 CB_ADDSTRING 同值，且本 hook 作用于
+         * 进程内所有模块的 IAT。若某处 SendMessageA(hwnd, 0x180, ...)
+         * 的 lParam 不是字符串指针（整数句柄/结构指针），直接解引用会
+         * 触发访问违规。先确认目标窗口确实是标准 ListBox 再读内存。 */
+        char cls[16];
+        if (IsWindow(hWnd) &&
+            GetClassNameA(hWnd, cls, sizeof(cls)) > 0 &&
+            lstrcmpiA(cls, "ListBox") == 0) {
+            LPCSTR s = (LPCSTR)lParam;
+            if (HasHighByte(s)) {
+                LPWSTR w = Big5ToWideN(s, LB_STR_SCAN_MAX);
+                if (w) {
+                    LRESULT r;
+                    LogListBoxFix(s, w);
+                    r = realSendMessageW(hWnd, Msg, wParam, (LPARAM)w);
+                    LocalFree(w);
+                    return r;
+                }
             }
         }
     }
