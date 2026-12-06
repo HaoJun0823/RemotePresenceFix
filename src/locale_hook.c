@@ -154,6 +154,14 @@ static int g_statusDrawLogged = 0;
 static int g_listboxFix = 1;        /* fontfix.ini: listBoxFix，原生列表控件 Big5->Unicode */
 static int g_listboxFixLogged = 0;
 
+/* 高低差 3D 地图颜色修正：
+ * 窗口化补丁把 dword_4F0F74 从 13h 改成 08h，使 SetDisplayMode(800,600,8)
+ * 被跳过，显示色深停留在桌面 32-bit。游戏内部色深标志 dword_4F0F70
+ * (VA 0x4F0F70) 因此变成 32，D3DRM 高低差地图按高色深分支渲染 → 整体偏红。
+ * 原版设计是 8-bit（调色板）模式。这里把该标志 clamp 回 8。
+ * 可通过 fontfix.ini 的 colorDepthFix 关闭（0=不干预）。 */
+static int g_colorDepthFix = 1;
+
 /* 实时记录一次字体高度修正到 hook_log.txt */
 static void LogFontFix(int oldH, int newH)
 {
@@ -225,6 +233,7 @@ static void LoadFontFixConfig(void)
     if (g_statusLift < 0) g_statusLift = 0;
     if (g_statusLift > 3) g_statusLift = 3;
     g_listboxFix = GetPrivateProfileIntW(L"fontfix", L"listBoxFix", 1, path);
+    g_colorDepthFix = GetPrivateProfileIntW(L"fontfix", L"colorDepthFix", 1, path);
 }
 
 static HFONT WINAPI hookCreateFontA(int h, int w, int esc, int orient, int weight,
@@ -625,6 +634,56 @@ static void WriteLog(int patched)
     CloseHandle(h);
 }
 
+/* exe 未重定位，imagebase=0x400000，dword_4F0F70 的 VA 固定。 */
+#define EXE_DEPTH_VA   ((volatile DWORD *)0x4F0F70)
+
+/* 记录一次色深观察到 hook_log.txt（只记前几次，且值变化时才记） */
+static DWORD g_lastDepthSeen = 0xFFFFFFFF;
+static int   g_depthLogCount = 0;
+static void LogColorDepth(DWORD cur, DWORD forced)
+{
+    WCHAR path[MAX_PATH], *slash;
+    char line[128];
+    int n;
+    HANDLE fh;
+    DWORD written;
+    if (g_depthLogCount >= 8 || cur == g_lastDepthSeen) return;
+    g_lastDepthSeen = cur;
+    g_depthLogCount++;
+    n = wsprintfA(line, "color depth dword_4F0F70=%u forced_to=%u\r\n",
+                  cur, forced ? 8u : 0u);
+    if (!GetModuleFileNameW(g_hDll, path, MAX_PATH)) return;
+    slash = wcsrchr(path, L'\\');
+    if (!slash) return;
+    wcscpy(slash + 1, L"hook_log.txt");
+    fh = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                     OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(fh, 0, NULL, FILE_END);
+    WriteFile(fh, line, n, &written, NULL);
+    CloseHandle(fh);
+}
+
+/* 周期性把游戏色深标志 clamp 回 8（原设计的 8-bit 调色板模式）。
+ * sub_44BED0 会在色深变化时改写它，所以必须持续守住。 */
+static DWORD WINAPI ColorDepthThread(LPVOID param)
+{
+    (void)param;
+    for (;;) {
+        DWORD cur;
+        __try {
+            cur = *EXE_DEPTH_VA;
+            LogColorDepth(cur, g_colorDepthFix);
+            if (g_colorDepthFix && cur != 8)
+                *EXE_DEPTH_VA = 8;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            /* 地址尚未提交（如自测程序）：不退出，下一轮重试，绝不崩溃 */
+        }
+        Sleep(120);
+    }
+    return 0;
+}
+
 static DWORD WINAPI PatchThread(LPVOID param)
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -644,6 +703,10 @@ static DWORD WINAPI PatchThread(LPVOID param)
 
     WriteLog(patched);
     if (g_hReady) { SetEvent(g_hReady); CloseHandle(g_hReady); g_hReady = NULL; }
+
+    /* 启动色深守护线程（Game 主窗口起来后才会写该全局，晚了也能追上） */
+    if (g_colorDepthFix)
+        CreateThread(NULL, 0, ColorDepthThread, NULL, 0, NULL);
     return 0;
 }
 

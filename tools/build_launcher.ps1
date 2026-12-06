@@ -26,6 +26,7 @@ try {
     cl.exe /nologo /O2 /MT /utf-8 "$src\test_fontfix.c" /Fe:test_fontfix.exe /Fo:test_fontfix.obj /link kernel32.lib user32.lib gdi32.lib
     cl.exe /nologo /O2 /MT /utf-8 "$src\test_status.c"  /Fe:test_status.exe  /Fo:test_status.obj  /link kernel32.lib user32.lib gdi32.lib
     cl.exe /nologo /O2 /MT /utf-8 "$src\test_listbox.c" /Fe:test_listbox.exe /Fo:test_listbox.obj /link kernel32.lib user32.lib gdi32.lib
+    cl.exe /nologo /O2 /MT /utf-8 "$src\test_colordepth.c" /Fe:test_colordepth.exe /Fo:test_colordepth.obj /link kernel32.lib user32.lib gdi32.lib
 } finally {
     Pop-Location
 }

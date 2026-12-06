@@ -19,6 +19,8 @@
 | 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**，产出 `dist/RemoPre.exe` |
 | 英文/数字文字下缘溢出表格 | 真实字体是 `CreateFontA(-12/-11)` + Big5 face → 现代系统 `tmHeight=15/13`，远超格子 9~10px；底部四标签专用 `ho=-11` 粗体 `tmAscent=11` 贴底 | 壳里 hook `CreateFontA`/`CreateFontIndirectA`：`-12/-11 → -10`；并对四个状态标签的 `DrawTextA` 矩形上移 2px | **已落地并通过自测** |
 | 最后一关「鎮壓」指令灰色，无法通关 | 繁中版 `sub_486330` 比日版多一条 `byte206==1 → return FALSE` 前置检查，玩家单位恰好满足该条件，平台区域判定 `PtInRect(190,6,237,25)` 永远走不到 | 文件偏移 `0x86341`：`jnz(75) → jmp(EB)`，1 字节，完全对齐日版逻辑 | **已落地并通过反编译验证** |
+| 3D 高低差地图整体偏红 | 窗口化补丁置位 `dword_4F0F74` bit3，跳过 `SetDisplayMode(800,600,8)`，色深标志 `dword_4F0F70` 停在桌面 32-bit，D3DRM 走高色深分支 | 壳里守护线程把 `dword_4F0F70` clamp 回 8（原设计 8-bit 调色板） | **已落地并通过自测** |
+| 偶发 C0000005 | `SendMessageA` hook 对 `LB_ADDSTRING` 的 `lParam` 无上限当字符串读，非字符串指针会访问违规 | 加窗口类校验 + 512 字节扫描上限 + 限长转换 | **已落地** |
 
 ---
 
@@ -489,3 +491,97 @@ call ds:SendMessageA        ; ← 原生控件按系统 ACP(936) 解读
 ### 可配置 / 可回退
 
 `fontfix.ini` 的 `listBoxFix=0` 可关闭，恢复原版乱码表现。
+
+---
+
+## 十二、问题七：3D 高低差地图整体偏红（本次新增）
+
+### 现象
+
+打开「高低差地圖」视图（D3DRM 3D 俯视地图），整体色调偏红。用户反馈出现时机不确定。
+
+### 证据链
+
+1. 定位到 3D 地图初始化 `sub_402750`（VA，繁中），它用 Direct3D Retained Mode 建场景。
+2. **用日版样本对照**：日版对应函数 `sub_402790`（`3DMapMode` 字符串 `0x4D80E4` 的 xref），
+   两者函数体**逐字节等价**——颜色/光照/背景常量完全相同。所以这不是繁中版翻译 bug，
+   而是运行时环境差异。
+3. 色深标志 `dword_4F0F70`（VA `0x4F0F70`，日版 `dword_4F5028`）决定渲染分支：
+
+   ```c
+   // sub_402750
+   if ( dword_4F0F70 >= 0x10 )
+       SetBackdrop(v5, 0xFF4C4C4C);   // 高色深：灰
+   else
+       SetBackdrop(v5, 0xFF000000);   // 8-bit：黑
+   ```
+
+   `sub_405400`（D3DRM 像素格式枚举回调）、`sub_4030B0`（右键菜单）、`sub_434CC0`（Config 基准）
+   都按 `dword_4F0F70` 分支。`sub_434CC0` 里 `3*(bpp>>3)+1997` 是 8/16/24/32-bit 四组单选按钮，
+   证明该标志就是显示色深位。
+4. **窗口化补丁是诱因**：把自己窗口化时把 `dword_4F0F74` 从 `0x13` 改成 `0x08`，
+   恰好置位 bit3。`sub_464F00` 里：
+
+   ```c
+   if ( (dword_4F0F74 & 8) != 0 || !SetDisplayMode(800, 600, 8, 0, 0) ) { ... }
+   ```
+
+   bit3=1 → 短路跳过 `SetDisplayMode(..., 8, ...)` → 显示模式保持桌面 32-bit。
+5. `sub_44BED0` 用 `GetDisplayMode` 读回色深写入 `dword_4F0F70`（`mov [4F0F70], eax` @ `0x44BFB0`），
+   于是标志变成 32；D3DRM 按高色深路径渲染 → 整体偏红。原版全屏强制 8-bit 时该值为 8。
+
+### 修复
+
+在 `locale_hook.dll` 里加守护线程（`ColorDepthThread`）：
+周期读取 exe 固定 VA `0x4F0F70`，把非 8 的值 clamp 回 **8**（原设计的 8-bit 调色板模式）。
+由于 `sub_44BED0` 会在色深变化时改写它，守护线程持续守住（每 120ms）。
+全程 `__try/__except` 保护且异常时重试不退出，地址不可用时绝不崩溃。
+
+自测（`test_colordepth.exe`，在 `0x4F0F70` 提交一页并写 32）：
+
+| | `*0x4F0F70` |
+|---|---|
+| 未注入 | 32 |
+| 经壳注入（默认） | **8**，`[OK clamp to 8]` |
+| 经壳注入 + `colorDepthFix=0` | 32（不干预） |
+
+`hook_log.txt` 记录 `color depth dword_4F0F70=32 forced_to=8`。
+
+### 可配置 / 可回退
+
+`fontfix.ini` 的 `colorDepthFix=0` 可关闭，恢复窗口化原表现（保留偏红）。
+
+> 说明：3D 地图是否恢复正常颜色需实机确认。若 clamp 到 8 后仍偏红或出现新的显示异常，
+> 请把 `colorDepthFix` 改回 0，并把 `hook_log.txt` 发回以便继续分析。
+
+---
+
+## 十三、问题八：偶发 C0000005（本次新增）
+
+### 现象
+
+用户反馈出现过一次 `0xC0000005`（访问违规），难以复现。
+
+### 根因（高危点）
+
+上一轮为修 RGT 列表乱码新增的 `SendMessageA` hook 里：
+
+```c
+if ( Msg == LB_ADDSTRING || Msg == LB_INSERTSTRING ) {
+    LPCSTR s = (LPCSTR)lParam;
+    if ( HasHighByte(s) ) ...   /* 直接解引用 lParam */
+}
+```
+
+问题：
+1. `LB_ADDSTRING` = `0x180`，与 `CB_ADDSTRING`（ComboBox）**同值**；该 hook 作用于进程内所有模块，
+   其他控件/自绘代码若以非字符串指针作 `lParam` 发该消息，直接解引用即访问违规。
+2. `HasHighByte` 原为无上限扫描，遇到无 NUL 结尾的缓冲区会一路读到未提交页 → C0000005。
+
+### 修复
+
+1. 加窗口类校验：`IsWindow(hWnd) && GetClassNameA(...) == "ListBox"` 才处理；
+2. `HasHighByte` 加 512 字节扫描上限；
+3. 新增限长转换 `Big5ToWideN(s, 512)`，避免 `MultiByteToWideChar(s, -1)` 无界读。
+
+三项都在 `locale_hook.c`，不影响 ListBox 修复本身（自测仍通过：注入后读回 `第 1 小隊`）。
