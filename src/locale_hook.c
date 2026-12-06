@@ -154,13 +154,20 @@ static int g_statusDrawLogged = 0;
 static int g_listboxFix = 1;        /* fontfix.ini: listBoxFix，原生列表控件 Big5->Unicode */
 static int g_listboxFixLogged = 0;
 
-/* 高低差 3D 地图颜色修正：
+/* 高低差 3D 地图颜色修正（已证实有害，默认关闭）：
  * 窗口化补丁把 dword_4F0F74 从 13h 改成 08h，使 SetDisplayMode(800,600,8)
- * 被跳过，显示色深停留在桌面 32-bit。游戏内部色深标志 dword_4F0F70
- * (VA 0x4F0F70) 因此变成 32，D3DRM 高低差地图按高色深分支渲染 → 整体偏红。
- * 原版设计是 8-bit（调色板）模式。这里把该标志 clamp 回 8。
- * 可通过 fontfix.ini 的 colorDepthFix 关闭（0=不干预）。 */
-static int g_colorDepthFix = 1;
+ * 被跳过，物理显示表面停留在桌面 32-bit；sub_44BED0 用 GetDisplayMode 读回
+ * 32 写进游戏内部色深标志 dword_4F0F70 (VA 0x4F0F70)。
+ *
+ * 曾经尝试把该标志 clamp 回 8，结果是【逻辑标志=8 / 物理表面=32-bit】的
+ * 不一致：D3DRM 按 8-bit 调色板索引去渲染 32-bit 表面，实机表现为
+ * 高低差地图完全不可见 + 战场地形出现雪花斑点，比原来的整体偏红更糟。
+ * 结论：色深标志必须与实际显示模式一致，单方面改标志是错误方向。
+ *
+ * 现在默认 0（不干预），让色深标志保持 32，回到"地图可见但偏红"的状态。
+ * 保留 1 这个开关仅供后续对照实验；真正要消除偏红，需要在 32-bit 路径上
+ * 处理 D3DRM 的像素格式/材质/光照，而不是伪造 8-bit 标志。 */
+static int g_colorDepthFix = 0;
 
 /* 实时记录一次字体高度修正到 hook_log.txt */
 static void LogFontFix(int oldH, int newH)
@@ -233,7 +240,7 @@ static void LoadFontFixConfig(void)
     if (g_statusLift < 0) g_statusLift = 0;
     if (g_statusLift > 3) g_statusLift = 3;
     g_listboxFix = GetPrivateProfileIntW(L"fontfix", L"listBoxFix", 1, path);
-    g_colorDepthFix = GetPrivateProfileIntW(L"fontfix", L"colorDepthFix", 1, path);
+    g_colorDepthFix = GetPrivateProfileIntW(L"fontfix", L"colorDepthFix", 0, path);
 }
 
 static HFONT WINAPI hookCreateFontA(int h, int w, int esc, int orient, int weight,
