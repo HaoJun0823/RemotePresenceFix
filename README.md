@@ -16,11 +16,12 @@
 | 乱码 | 游戏本体是**繁体中文 Big5** 版；MFC/USER32 把 Big5 字节按 `CP_ACP`(936/GBK) 转成 UTF-16 | 自封装 `RemoPreLauncher.exe` + `locale_hook.dll`（IAT hook，强制 CP950） | **已落地并通过自测** |
 | 文字不显示 | 同上：动态拼装的字符串在 CP936 下解成垃圾码点；静态 GDI 文本因字体本身就是 Big5 反而正常 | 同上 | **已落地并通过自测** |
 | 音频依赖 CD | 启动逻辑只在 `SND\` 下找不到 BGM/BGMWAV 子目录时才去找 CD | 在 `SND\BGMWAV\` 放 `BGMxx.DAT`（就是标准 WAV） | **已落地**，无需改 exe |
-| 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**，产出 `dist/RemoPre.exe` |
+| 开头全屏独占 | 启动窗口用 `SetCooperativeLevel(hwnd, 0x13)` = 全屏独占 | 改 2 字节 `0x13 → 0x08`（DDSCL_NORMAL） | **已落地**；现已从静态 exe 补丁改为壳运行时补丁，窗口/全屏由 `windowed` 配置 |
 | 英文/数字文字下缘溢出表格 | 真实字体是 `CreateFontA(-12/-11)` + Big5 face → 现代系统 `tmHeight=15/13`，远超格子 9~10px；底部四标签专用 `ho=-11` 粗体 `tmAscent=11` 贴底 | 壳里 hook `CreateFontA`/`CreateFontIndirectA`：`-12/-11 → -10`；并对四个状态标签的 `DrawTextA` 矩形上移 2px | **已落地并通过自测** |
 | 最后一关「鎮壓」指令灰色，无法通关 | 繁中版 `sub_486330` 比日版多一条 `byte206==1 → return FALSE` 前置检查，玩家单位恰好满足该条件，平台区域判定 `PtInRect(190,6,237,25)` 永远走不到 | 文件偏移 `0x86341`：`jnz(75) → jmp(EB)`，1 字节，完全对齐日版逻辑 | **已落地并通过反编译验证** |
 | 3D 高低差地图整体偏红 | 窗口化补丁置位 `dword_4F0F74` bit3，跳过 `SetDisplayMode(800,600,8)`，色深标志 `dword_4F0F70` 停在桌面 32-bit，D3DRM 走高色深分支 | 曾尝试 clamp 回 8，实机导致地图不可见 + 雪花斑点（逻辑 8 / 物理 32 不一致）；**已回退**，保留现象，仅 `colorDepthFix=1` 可对照实验 | **已回退，偏红暂不修复** |
 | 偶发 C0000005 | `SendMessageA` hook 对 `LB_ADDSTRING` 的 `lParam` 无上限当字符串读，非字符串指针会访问违规 | 加窗口类校验 + 512 字节扫描上限 + 限长转换 | **已落地** |
+| exe 二进制补丁改为运行时 | 原方案要分发改过的 `RemoPre_Fix.exe`；有反馈全屏下颜色反而正常，希望能切换窗口/全屏 | 4 处补丁搬进 `locale_hook.dll`，在主线程放行前打到**原版 exe** 内存；`fontfix.ini` 的 `windowed` 控制窗口(1)/全屏(0) | **已落地**，见第十四章 |
 
 ---
 
@@ -644,3 +645,75 @@ if ( Msg == LB_ADDSTRING || Msg == LB_INSERTSTRING ) {
 3. 新增限长转换 `Big5ToWideN(s, 512)`，避免 `MultiByteToWideChar(s, -1)` 无界读。
 
 三项都在 `locale_hook.c`，不影响 ListBox 修复本身（自测仍通过：注入后读回 `第 1 小隊`）。
+
+---
+
+## 十四、exe 二进制补丁迁移到 DLL + 全屏/窗口可配置（本次新增）
+
+### 背景
+
+此前二进制改动是**静态打进 exe** 的：分发 `RemoPre_Fix.exe`（原版 + 4 处补丁），启动器拉起它。
+两个新问题让这个方案不够用：
+
+1. 有反馈称**全屏独占下颜色反而正常**，希望窗口/全屏可切换；静态补丁写死了窗口化，无法切回。
+2. 分发"改过的 exe"总让人生疑，希望主程序保持原版、修复都集中在壳里。
+
+### 方案
+
+把 `make_patch.py` 的 4 处补丁从"写 exe 文件"改为"写进程内存"，时机放在
+`PatchThread` 里、**ready 事件之前**——此时启动器还挂着我们，游戏自己的启动代码
+尚未执行，运行时改内存与静态补丁完全等价。
+
+`RemoPre.exe` 的关键属性（本次用 Python 解析 PE 头确认）：
+
+| 项 | 值 | 意义 |
+|---|---|---|
+| Machine | `0x14C` (i386) | 32 位 |
+| ImageBase | `0x400000` | 固定基址 |
+| DllCharacteristics | `0x0` | **无 ASLR**，地址恒定 |
+| SectionAlign / FileAlign | `0x1000` / `0x1000` | 文件偏移与 RVA 差值 = `0x400000` |
+
+由此得到文件偏移 → 运行时 VA 的换算（`VA = 文件偏移 + 0x400000`）：
+
+| 文件偏移 | 运行时 VA | 原字节 | 新字节 | 作用 |
+|---|---|---|---|---|
+| `0x64960` | `0x464960` | `13` | `08` | `dword_4F0F74` 全局协作级标志 |
+| `0x64968` | `0x464968` | `13` | `08` | `SetCooperativeLevel` 的 `push` 参数 |
+| `0x86341` | `0x486341` | `75` | `EB` | `sub_486330` `jnz→jmp`，跳过错误的 `byte206==1` 提前返回 |
+| `0xD8EEC` | `0x4D8EEC` | `91 53 91 CC 83 7D 83 62 83` | `A5 FE C5 E9 A6 61 B9 CF 00` | `全体マップ`(SJIS) → `全體地圖`(Big5) |
+
+实现要点（`src/locale_hook.c`）：
+
+- `ApplyExeBytes(va, bytes, len, desc)`：`VirtualProtect` 临时改 `PAGE_EXECUTE_READWRITE`，
+  `memcpy` 写入，`FlushInstructionCache`，再恢复原保护；全程 `__try/__except` 包裹，
+  地址不可访问时绝不崩溃（这正是自测程序里地址未提交却不崩的原因）。
+- **无条件写目标字节**：不校验原值。这带来两个好处——
+  ① 原版 exe 与已打补丁的 Fix 版结果一致；② `windowed=0` 能把 Fix 版**改回** `0x13` 全屏。
+- 前两处由 `windowed` 决定写 `0x08`（窗口）还是 `0x13`（全屏）；
+  后两处（鎮壓、`???` 标题）与显示模式无关，始终应用。
+- 每处补丁的 `原字节->新字节` 写入 `hook_log.txt`，便于核对。
+
+启动器同步调整（`src/launcher.c`）：默认目标从 `RemoPre_Fix.exe` 改为 `RemoPre.exe`，
+找不到原版才回退到 Fix 版（兼容已有目录）。至此分发只需原版 exe + 壳。
+
+### 验证
+
+- **字节链**：直接比对两 exe，差异恰好只有上述 4 处共 12 字节；PE 头确认 VA 换算与无 ASLR。
+- **注入链**：`test_hook.exe` 注入实测，补丁线程正常执行、日志正常写出，
+  记录到 `exe patch VA=0x464960 00->08` 等四行（`00` 是测试进程未提交内存的读取值，
+  真实 exe 该处为 `13`，会自动记录成 `13->08`）。SEH 保护生效，无崩溃。
+- **端到端**：需在**游戏本体**（有完整数据）上双击 `RemoPreLauncher.exe` 运行一次，
+  查 `hook_log.txt` 中四行 `exe patch` 的左边是否为原字节 `13/13/75/…`。
+  本次自动化环境权限不足（`VirtualAllocEx` 返回 `5 = ACCESS_DENIED`，非提权 shell
+  无法对游戏进程注入），故端到端留待实机确认——用户手动双击是提权运行的，不受此限。
+
+### 可配置 / 可回退
+
+`fontfix.ini` 的 `windowed`：
+
+- `windowed=1`（默认）：窗口化，等价于旧 Fix 版行为（`0x13→0x08`）；
+- `windowed=0`：全屏独占，写回 `0x13`，跳过补丁即原版显示模式。有反馈全屏下 3D 地图颜色正常，
+  遇到高低差地图偏红/发黑的用户可试此模式（代价是回到全屏独占）。
+
+回退兜底：exe 本体始终是原版，删掉壳直接双击 `RemoPre.exe` 即完全恢复原版行为
+（中文会乱码，但确认"是否补丁导致的问题"时很有用）。

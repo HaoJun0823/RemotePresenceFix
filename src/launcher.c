@@ -10,7 +10,8 @@
  *
  * 用法：
  *   RemoPreLauncher.exe [目标exe] [参数...]
- *   不带参数时启动同目录下的 RemoPre_Fix.exe（窗口化补丁版）。
+ *   不带参数时启动同目录下的 RemoPre.exe（原版；补丁由 DLL 在运行时完成）。
+ *   找不到原版时回退 RemoPre_Fix.exe，兼容已有目录。
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -69,9 +70,11 @@ int main(int argc, char **argv)
         if (argc > 1) {
             MultiByteToWideChar(CP_ACP, 0, argv[1], -1, exe, MAX_PATH);
         } else {
-            JoinPath(defaultExe, MAX_PATH, dir, L"RemoPre_Fix.exe");
+            /* exe 补丁已搬进 locale_hook.dll，默认用原版 RemoPre.exe；
+             * 找不到才回退旧 Fix 版，保证老目录仍可直接升级启动器使用。 */
+            JoinPath(defaultExe, MAX_PATH, dir, L"RemoPre.exe");
             if (GetFileAttributesW(defaultExe) == INVALID_FILE_ATTRIBUTES)
-                JoinPath(defaultExe, MAX_PATH, dir, L"RemoPre.exe");
+                JoinPath(defaultExe, MAX_PATH, dir, L"RemoPre_Fix.exe");
             wcsncpy(exe, defaultExe, MAX_PATH - 1);
             exe[MAX_PATH - 1] = 0;
         }

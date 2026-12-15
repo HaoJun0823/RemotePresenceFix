@@ -23,6 +23,9 @@ EXCLUDE_FILES = {
     "hook_log.txt",
     "RemoPre.exe.i64",
     "RemoPre.exe.idb",
+    # 补丁已全部搬进 locale_hook.dll，分发只需原版 exe + 壳。
+    # Fix 版仅本地留作兼容回退，不进分发包，避免误双击绕过壳。
+    "RemoPre_Fix.exe",
 }
 # 完全排除的顶层目录
 EXCLUDE_DIRS = {"SAVE"}

@@ -2,6 +2,9 @@
 *.obj
 dist/obj/
 
+# 隔离验证环境（复制到 dist 下的一次性测试目录）
+dist/testenv/
+
 # 本地测试程序（只用于开发验证，不是交付物）
 dist/test_*.exe
 

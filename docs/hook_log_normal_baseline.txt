@@ -1,0 +1,36 @@
+locale_hook loaded. pid=16472 patched_iat_entries=49 GetACP(hooked)=950
+CreateFont height -11 -> -10 (fit 10px cell)
+CreateFont height -12 -> -10 (fit 10px cell)
+CreateFont height -12 -> -10 (fit 10px cell)
+CreateFont height -12 -> -10 (fit 10px cell)
+CreateFont height -12 -> -10 (fit 10px cell)
+window title raw bytes: 52 65 6D 6F 74 65 50 72 65 73 65 6E -> U+0052 0065 006D 006F
+window title raw bytes: 52 65 6D 6F 74 65 50 72 65 73 65 6E -> U+0052 0065 006D 006F
+CreateFont height -12 -> -10 (fit 10px cell)
+CreateFont height -12 -> -10 (fit 10px cell)
+CreateFont height -12 -> -10 (fit 10px cell)
+window title raw bytes: A7 40 BE D4 BB A1 A9 FA -> U+4F5C 6230 8AAA 660E
+window title raw bytes: A5 BB A7 40 BE D4 AA BA B4 A3 A5 DC -> U+672C 4F5C 6230 7684
+window title raw bytes: A6 55 A6 EC A1 41 B0 A8 A7 51 AF 49 -> U+5404 4F4D FF0C 99AC
+window title raw bytes: 20 -> U+0020
+window title raw bytes: 20 -> U+0020
+window title raw bytes: A5 FE C5 E9 A6 61 B9 CF -> U+5168 9AD4 5730 5716
+window title raw bytes: B3 E6 A6 EC B1 A1 B3 F8 -> U+55AE 4F4D 60C5 5831
+window title raw bytes: B0 AA A7 43 AE 74 A6 61 B9 CF -> U+9AD8 4F4E 5DEE 5730
+window title raw bytes: 42 55 4C 4C 45 54 2E 53 48 4F 54 -> U+0042 0055 004C 004C
+window title raw bytes: 20 -> U+0020
+window title raw bytes: 20 -> U+0020
+window title raw bytes: 20 -> U+0020
+window title raw bytes: 20 -> U+0020
+window title raw bytes: 31 3A 33 -> U+0031 003A 0033
+window title raw bytes: 32 3A 30 -> U+0032 003A 0030
+window title raw bytes: 33 3A 30 -> U+0033 003A 0030
+window title raw bytes: 34 3A 30 -> U+0034 003A 0030
+window title raw bytes: 35 3A 30 -> U+0035 003A 0030
+window title raw bytes: 36 3A 30 -> U+0036 003A 0030
+status label DrawText rect top -= 2
+window title raw bytes: E9 5F CA BC D0 C2 DF 5B 91 F2 -> U+5DB1 5B8E 9654 7D7F
+window title raw bytes: E9 5F 86 A2 99 6E B0 B8 -> U+5DB1 F209 E9FE 5076
+window title raw bytes: B1 A3 B4 E6 99 6E B0 B8 -> U+60B5 6E54 E9FE 5076
+window title raw bytes: 52 65 6D 6F 74 65 50 72 65 73 65 6E -> U+0052 0065 006D 006F
+window title raw bytes: 20 -> U+0020

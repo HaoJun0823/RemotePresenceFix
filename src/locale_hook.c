@@ -169,6 +169,24 @@ static int g_listboxFixLogged = 0;
  * 处理 D3DRM 的像素格式/材质/光照，而不是伪造 8-bit 标志。 */
 static int g_colorDepthFix = 0;
 
+/* ---- exe 运行时补丁：把 make_patch.py 原先写死在 RemoPre_Fix.exe 里的
+ * 4 处改动搬进 DLL，这样分发时 exe 可以用原版，窗口/全屏也能配置。
+ *
+ * RemoPre.exe 无 ASLR（DllCharacteristics=0），ImageBase=0x400000，
+ * .text/.data 的「文件偏移 + 0x400000」就是运行时 VA：
+ *   文件 0x64960 -> VA 0x464960  (全局标志 dword_4F0F74)
+ *   文件 0x64968 -> VA 0x464968  (SetCooperativeLevel 参数)
+ *   文件 0x86341 -> VA 0x486341  (最后一关鎮壓 bug)
+ *   文件 0xD8EEC -> VA 0x4D8EEC  (??? 标题 Shift-JIS -> Big5)
+ *
+ * 补丁在 PatchThread 里、ready 事件之前执行；此时启动器还挂着我们，
+ * 游戏自己的启动代码尚未跑到这些指令，所以运行时改内存等价于静态补丁。
+ *
+ * 无条件写目标字节（幂等）：无论 exe 是原版还是已打补丁的 Fix 版，
+ * 结果都一致；windowed=0 甚至能把 Fix 版改回全屏。 */
+static int g_windowed = 1;   /* fontfix.ini: windowed，默认 1=窗口化(与旧 Fix 版一致) */
+static char g_exePatchLog[1024] = "";
+
 /* 实时记录一次字体高度修正到 hook_log.txt */
 static void LogFontFix(int oldH, int newH)
 {
@@ -241,6 +259,7 @@ static void LoadFontFixConfig(void)
     if (g_statusLift > 3) g_statusLift = 3;
     g_listboxFix = GetPrivateProfileIntW(L"fontfix", L"listBoxFix", 1, path);
     g_colorDepthFix = GetPrivateProfileIntW(L"fontfix", L"colorDepthFix", 0, path);
+    g_windowed = GetPrivateProfileIntW(L"fontfix", L"windowed", 1, path) ? 1 : 0;
 }
 
 static HFONT WINAPI hookCreateFontA(int h, int w, int esc, int orient, int weight,
@@ -620,6 +639,78 @@ static int PatchModule(HMODULE mod)
     return n;
 }
 
+/* 追加一行 exe 补丁记录到内存缓冲，由 WriteLog 一并写出 */
+static void LogExePatchLine(const char *line)
+{
+    size_t used = strlen(g_exePatchLog);
+    size_t add = strlen(line);
+    if (used + add + 1 > sizeof(g_exePatchLog)) return;
+    memcpy(g_exePatchLog + used, line, add + 1);
+}
+
+static void LogExePatchBytes(DWORD va, const BYTE *before, const BYTE *after,
+                             int len, const char *desc)
+{
+    char line[200];
+    int n = 0, i;
+    n += wsprintfA(line + n, "exe patch VA=0x%06X ", va);
+    for (i = 0; i < len; i++) n += wsprintfA(line + n, "%02X", before[i]);
+    n += wsprintfA(line + n, "->");
+    for (i = 0; i < len; i++) n += wsprintfA(line + n, "%02X", after[i]);
+    n += wsprintfA(line + n, "  %s\r\n", desc);
+    LogExePatchLine(line);
+}
+
+/* 无条件写目标字节。用 SEH 包住，万一某处地址不可访问也不拖垮补丁线程。 */
+static int ApplyExeBytes(DWORD va, const BYTE *bytes, int len, const char *desc)
+{
+    BYTE *p = (BYTE *)va;
+    BYTE before[16];
+    DWORD oldProt, tmp;
+    int ok = 0;
+    if (len <= 0 || len > 16) return 0;
+    memset(before, 0, sizeof(before));
+    __try {
+        memcpy(before, p, (size_t)len);
+        if (VirtualProtect(p, (size_t)len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            memcpy(p, bytes, (size_t)len);
+            FlushInstructionCache(GetCurrentProcess(), p, (size_t)len);
+            VirtualProtect(p, (size_t)len, oldProt, &tmp);
+            ok = 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = 0;
+    }
+    LogExePatchBytes(va, before, bytes, len, desc);
+    return ok;
+}
+
+static void ApplyExePatches(void)
+{
+    static const BYTE bFull[] = { 0x13 };
+    static const BYTE bWin[]  = { 0x08 };
+    static const BYTE bJmp[]  = { 0xEB };
+    /* 「全體地圖」Big5 8 bytes + NUL；复刻 make_patch.py 的 9 字节替换 */
+    static const BYTE bBig5Map[] = { 0xA5,0xFE,0xC5,0xE9,0xA6,0x61,0xB9,0xCF,0x00 };
+    char line[96];
+
+    wsprintfA(line, "windowed=%d (1=window DDSCL_NORMAL / 0=fullscreen exclusive)\r\n",
+              g_windowed ? 1 : 0);
+    LogExePatchLine(line);
+
+    /* 两处协作级别：窗口化写 0x08，全屏写回 0x13 */
+    ApplyExeBytes(0x464960, g_windowed ? bWin : bFull, 1,
+                  "cooperation flag dword_4F0F74");
+    ApplyExeBytes(0x464968, g_windowed ? bWin : bFull, 1,
+                  "SetCooperativeLevel param");
+
+    /* 以下两处与窗口/全屏无关，始终应用 */
+    ApplyExeBytes(0x486341, bJmp, 1,
+                  "sub_486330 jnz->jmp skip bogus byte206 early return");
+    ApplyExeBytes(0x4D8EEC, bBig5Map, (int)sizeof(bBig5Map),
+                  "SJIS map title -> Big5");
+}
+
 static void WriteLog(int patched)
 {
     WCHAR path[MAX_PATH], *slash;
@@ -638,6 +729,7 @@ static void WriteLog(int patched)
         (unsigned)GetCurrentProcessId(), patched, hookGetACP());
     WriteFile(h, text, n, &written, NULL);
     if (g_titleLog[0]) WriteFile(h, g_titleLog, (DWORD)strlen(g_titleLog), &written, NULL);
+    if (g_exePatchLog[0]) WriteFile(h, g_exePatchLog, (DWORD)strlen(g_exePatchLog), &written, NULL);
     CloseHandle(h);
 }
 
@@ -707,6 +799,9 @@ static DWORD WINAPI PatchThread(LPVOID param)
         }
         CloseHandle(snap);
     }
+
+    /* 在游戏主线程恢复之前打 exe 运行时补丁（等价于 make_patch.py 的静态补丁） */
+    ApplyExePatches();
 
     WriteLog(patched);
     if (g_hReady) { SetEvent(g_hReady); CloseHandle(g_hReady); g_hReady = NULL; }
